@@ -1,0 +1,258 @@
+---
+title: "Game state synchronization"
+description: "How Robust Toolbox replicates entity and component state from server to clients using PVS, dirty flagging, and the ComponentGetState / ComponentHandleState event pair."
+---
+
+The game state system is the primary mechanism for keeping the client world in sync with the server. Every tick the server collects the current state of all dirty networked components, packages it into a `GameState`, and sends it to each client via `MsgState`. The client applies the state through `IClientGameStateManager`.
+
+## PVS — Potentially Visible Set
+
+The server does not send every entity to every client. Instead it maintains a **Potentially Visible Set** for each session: only entities within the session's view range (and their parents and children) are included in that session's game state.
+
+When an entity leaves a client's PVS the server sends a `MsgStateLeavePvs` message so the client can clean it up:
+
+```csharp
+// MsgStateLeavePvs carries the list of entities that left the client's view
+public sealed class MsgStateLeavePvs : NetMessage
+{
+    public List<NetEntity> Entities;
+    public GameTick Tick;
+}
+```
+
+### Overriding PVS
+
+You can force entities outside the normal range to be sent using `SharedPvsOverrideSystem`:
+
+```csharp
+// Force an entity to be sent to all clients regardless of range
+_pvsOverride.AddGlobalOverride(uid);
+
+// Force an entity to be sent to a specific session
+_pvsOverride.AddSessionOverride(uid, session);
+
+// Remove overrides when they are no longer needed
+_pvsOverride.RemoveGlobalOverride(uid);
+_pvsOverride.RemoveSessionOverride(uid, session);
+```
+
+`ViewSubscriptions` on `ICommonSession` lets you add extra "eyes" whose PVS range is included when calculating what a session can see.
+
+## GameState structure
+
+A `GameState` is a snapshot that describes what changed between two ticks:
+
+```csharp
+public sealed class GameState
+{
+    public readonly GameTick FromSequence;  // previous tick
+    public readonly GameTick ToSequence;    // current tick
+
+    public readonly NetListAsArray<EntityState> EntityStates;    // dirty components per entity
+    public readonly NetListAsArray<SessionState> PlayerStates;   // session info
+    public readonly NetListAsArray<NetEntity> EntityDeletions;   // entities that were deleted
+}
+```
+
+States larger than 256 bytes are compressed with ZStd before sending. States larger than the MTU threshold are sent reliably; small states are sent unreliably for lower latency.
+
+## Making a component networked
+
+<Steps>
+  <Step title="Add [NetworkedComponent]">
+    Apply the attribute to your component class. This tells the engine that the component participates in game state replication.
+
+    ```csharp
+    [NetworkedComponent]
+    public sealed partial class HealthComponent : Component
+    {
+        public float CurrentHealth;
+        public float MaxHealth;
+    }
+    ```
+  </Step>
+
+  <Step title="Define a ComponentState">
+    Create a record or class that holds the data you want to send to clients. Decorate it with `[Serializable, NetSerializable]`.
+
+    ```csharp
+    [Serializable, NetSerializable]
+    public sealed class HealthComponentState : IComponentState
+    {
+        public float CurrentHealth;
+        public float MaxHealth;
+
+        public HealthComponentState(float current, float max)
+        {
+            CurrentHealth = current;
+            MaxHealth = max;
+        }
+    }
+    ```
+
+    <Note>
+    Only include data clients actually need. Omit server-only fields (e.g., damage formulas, admin flags) to avoid leaking privileged state.
+    </Note>
+  </Step>
+
+  <Step title="Handle ComponentGetState">
+    In your entity system, subscribe to `ComponentGetState` to provide the current state when the engine asks for it.
+
+    ```csharp
+    public override void Initialize()
+    {
+        base.Initialize();
+        SubscribeLocalEvent<HealthComponent, ComponentGetState>(OnGetState);
+        SubscribeLocalEvent<HealthComponent, ComponentHandleState>(OnHandleState);
+    }
+
+    private void OnGetState(EntityUid uid, HealthComponent comp, ref ComponentGetState args)
+    {
+        args.State = new HealthComponentState(comp.CurrentHealth, comp.MaxHealth);
+    }
+    ```
+
+    The engine raises `ComponentGetState` on the server only when the component is dirty for the given tick. You can inspect `args.Player` to send player-specific state, or check `args.ReplayState` to handle replay recordings differently.
+  </Step>
+
+  <Step title="Handle ComponentHandleState">
+    Subscribe to `ComponentHandleState` on the client to apply incoming state. Either `Current` or `Next` is guaranteed to be non-null (the assertion in the engine ensures this). `Next` contains the subsequent tick's state when interpolation is active; always null-check `Current` before using it.
+
+    ```csharp
+    private void OnHandleState(EntityUid uid, HealthComponent comp,
+        ref ComponentHandleState args)
+    {
+        if (args.Current is not HealthComponentState state)
+            return;
+
+        comp.CurrentHealth = state.CurrentHealth;
+        comp.MaxHealth = state.MaxHealth;
+    }
+    ```
+  </Step>
+
+  <Step title="Call Dirty() to flag changes">
+    Whenever you modify a networked component on the server, mark it dirty so the engine knows to include it in the next state send.
+
+    ```csharp
+    comp.CurrentHealth -= damage;
+    Dirty(uid, comp);
+    ```
+
+    Forgetting to call `Dirty()` means clients will never see the change. You only need to call it once per tick per component; multiple calls in the same tick are coalesced.
+  </Step>
+</Steps>
+
+## Complete example
+
+Below is a self-contained example of a networked component that tracks a door's open/closed state.
+
+```csharp
+// Component definition
+[NetworkedComponent]
+public sealed partial class DoorComponent : Component
+{
+    public bool IsOpen;
+}
+
+// State definition
+[Serializable, NetSerializable]
+public sealed class DoorComponentState : IComponentState
+{
+    public bool IsOpen;
+
+    public DoorComponentState(bool isOpen)
+    {
+        IsOpen = isOpen;
+    }
+}
+
+// Entity system (shared — runs on both sides)
+public sealed class DoorSystem : EntitySystem
+{
+    public override void Initialize()
+    {
+        base.Initialize();
+        SubscribeLocalEvent<DoorComponent, ComponentGetState>(OnGetState);
+        SubscribeLocalEvent<DoorComponent, ComponentHandleState>(OnHandleState);
+    }
+
+    // Server: build state snapshot
+    private void OnGetState(EntityUid uid, DoorComponent comp, ref ComponentGetState args)
+    {
+        args.State = new DoorComponentState(comp.IsOpen);
+    }
+
+    // Client: apply incoming state
+    private void OnHandleState(EntityUid uid, DoorComponent comp,
+        ref ComponentHandleState args)
+    {
+        if (args.Current is not DoorComponentState state)
+            return;
+
+        comp.IsOpen = state.IsOpen;
+    }
+
+    // Server: toggle the door and mark dirty
+    public void ToggleDoor(EntityUid uid, DoorComponent? comp = null)
+    {
+        if (!Resolve(uid, ref comp))
+            return;
+
+        comp.IsOpen = !comp.IsOpen;
+        Dirty(uid, comp);  // <-- required so clients receive the update
+    }
+}
+```
+
+## Filtering state per player
+
+`ComponentGetState` exposes which player the state is being sent to. Use this to hide information from players who should not have it:
+
+```csharp
+private void OnGetState(EntityUid uid, SecretComponent comp, ref ComponentGetState args)
+{
+    // Don't reveal the secret to players who don't own this entity
+    if (!args.ReplayState && args.Player?.AttachedEntity != uid)
+    {
+        args.State = new SecretComponentState(revealed: false);
+        return;
+    }
+
+    args.State = new SecretComponentState(revealed: true, secret: comp.Secret);
+}
+```
+
+You can also cancel state sending entirely by subscribing to `ComponentGetStateAttemptEvent` and setting `args.Cancelled = true`.
+
+## Client-side prediction with RaisePredictiveEvent
+
+When the client wants to perform an action and immediately see the result without waiting for a server round-trip, use `RaisePredictiveEvent`:
+
+```csharp
+// In a client-side entity system
+RaisePredictiveEvent(new OpenDoorEvent { Door = GetNetEntity(doorUid) });
+```
+
+This simultaneously:
+- Sends the event to the server.
+- Raises the event locally on every re-prediction of the current tick so the client sees an immediate response.
+
+The server applies the authoritative result in the next game state, and the client state manager corrects any misprediction automatically.
+
+<Warning>
+Systems that handle predictive events must be idempotent across re-predictions. Avoid side effects like spawning entities or playing sounds inside a predictive handler unless you guard against `IGameTiming.IsFirstTimePredicted`.
+</Warning>
+
+## Client state manager
+
+`IClientGameStateManager` drives state application on the client:
+
+| Member | Purpose |
+|---|---|
+| `IsPredictionEnabled` | Whether client-side prediction is active (`NetPredict` CVar) |
+| `ApplyGameState()` | Apply the buffered state for the current tick |
+| `ResetPredictedEntities()` | Roll back entities that diverged during prediction |
+| `RequestFullState()` | Ask the server for a complete resync (e.g., after a missed packet) |
+| `PartialStateReset(...)` | Reset to an earlier state for replay scrubbing |
+| `MinBufferSize` | Minimum buffered states required (1 without interpolation, 2 with) |

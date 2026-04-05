@@ -1,97 +1,71 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Robust Toolbox"
+description: "A C# multiplayer game engine powering Space Station 14 — featuring an Entity-Component-System architecture, built-in networking, physics, rendering, and a YAML-driven prototype system."
 ---
 
-## Setting up
+Robust Toolbox is the open-source game engine behind [Space Station 14](https://github.com/space-wizards/space-station-14). It provides everything you need to build multiplayer games in C#: an ECS framework, client-server networking, a physics engine, an OpenGL renderer, and a data-driven prototype system — all designed for real-time multiplayer from the ground up.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Introduction" icon="book-open" href="/introduction">
+    Learn what Robust Toolbox is, what it provides, and when to use it.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Set up your first Robust Toolbox project and get to a running game.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="ECS Overview" icon="cubes" href="/core/ecs-overview">
+    Understand the Entity-Component-System architecture at the heart of the engine.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Networking" icon="network-wired" href="/networking/overview">
+    Learn how client-server state synchronization and net messages work.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Core areas
 
-Everything you need to create world-class documentation.
+<CardGroup cols={2}>
+  <Card title="Entity Systems" icon="gears" href="/core/entity-systems">
+    Build gameplay logic with the EntitySystem base class and event bus.
+  </Card>
+  <Card title="Components" icon="puzzle-piece" href="/core/components">
+    Define data-bearing components and attach them to entities.
+  </Card>
+  <Card title="Dependency Injection" icon="sitemap" href="/core/ioc-dependency-injection">
+    Use the built-in IoC container to wire services together.
+  </Card>
+  <Card title="Prototypes" icon="database" href="/systems/prototypes">
+    Define reusable YAML data blueprints for entities and game objects.
+  </Card>
+  <Card title="Physics" icon="atom" href="/systems/physics">
+    Add rigid-body physics and collision detection to your entities.
+  </Card>
+  <Card title="Map Format" icon="map" href="/systems/map-format">
+    Save and load tile-based maps with serialized entity data.
+  </Card>
+  <Card title="Graphics & Rendering" icon="display" href="/client/graphics-rendering">
+    Render sprites, shaders, and overlays with the Clyde OpenGL renderer.
+  </Card>
+  <Card title="User Interface" icon="window-restore" href="/client/user-interface">
+    Build game UIs with the built-in control system and XAML support.
+  </Card>
+</CardGroup>
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+## Advanced features
 
-## Need inspiration?
+<CardGroup cols={2}>
+  <Card title="Serialization" icon="file-code" href="/advanced/serialization">
+    Serialize game data to YAML with custom type serializers.
+  </Card>
+  <Card title="Toolshed Console" icon="terminal" href="/advanced/toolshed-console">
+    Use the in-game scripting console for debugging and administration.
+  </Card>
+  <Card title="Sandboxing" icon="shield-halved" href="/advanced/sandboxing">
+    Safely load untrusted content code with the sandbox system.
+  </Card>
+  <Card title="Replays" icon="film" href="/advanced/replays">
+    Record and play back game sessions for debugging and review.
+  </Card>
+</CardGroup>
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Note>
+  Robust Toolbox is the **engine** layer — it does not run standalone. Use the [Space Station 14 content repo](https://github.com/space-wizards/space-station-14) or the [multiplayer template](https://github.com/space-wizards/RobustToolboxTemplate) to start a project.
+</Note>

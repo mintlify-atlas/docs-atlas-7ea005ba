@@ -1,0 +1,73 @@
+---
+title: "Introduction"
+description: "What Robust Toolbox is, how it is architected, and when to use it."
+---
+
+Robust Toolbox is an open-source C# game engine built primarily for [Space Station 14](https://github.com/space-wizards/space-station-14). It is designed from the start for real-time multiplayer, and supports both multiplayer and singleplayer projects. The engine handles networking, entity management, physics, rendering, input, audio, and more — your game code (the "content layer") sits on top of it.
+
+<Note>
+  Robust Toolbox is the **engine** layer. It does not run as a standalone executable. To start a project, use the [multiplayer template](https://github.com/space-wizards/RobustToolboxTemplate) or the [singleplayer template](https://github.com/space-wizards/RobustToolboxTemplateSingleplayer). Do not clone RobustToolbox directly for game development.
+</Note>
+
+## Relationship to Space Station 14
+
+Space Station 14 (SS14) is the primary consumer of Robust Toolbox. The engine and the game are developed in separate repositories:
+
+- **RobustToolbox** — the engine: ECS, networking, rendering, physics, IoC, prototypes.
+- **space-station-14** — the content layer: game rules, items, maps, UI, and everything specific to SS14.
+
+If you are modifying Robust Toolbox itself, work inside the SS14 content repo; it references the engine as a submodule. If you are building your own game, use one of the template repositories linked above.
+
+## Architectural pillars
+
+### Entity-Component-System (ECS)
+
+All game objects in Robust Toolbox are **entities** — integer identifiers with no behaviour of their own. Data is attached to entities as **components** (plain C# classes). Behaviour lives in **entity systems**, which query for entities that have specific components and respond to events. This separation keeps data and logic decoupled and makes networked state synchronisation straightforward.
+
+### Inversion of Control (IoC)
+
+The engine uses its own lightweight IoC container (`IoCManager`) to wire services together. Engine and content services are registered at startup and injected via `[Dependency]` attributes. Entity systems resolve dependencies automatically when instantiated by the `EntitySystemManager`.
+
+### Networking
+
+Robust Toolbox uses a client-server model built on top of Lidgren.Network. The server is authoritative; clients receive component state deltas each tick. The shared/client/server assembly split enforces which code runs where: shared code runs on both sides, client code only on clients, server code only on servers.
+
+### Physics
+
+The engine includes a 2D physics engine (based on Box2D) integrated directly with the ECS. Rigid bodies, fixtures, and collision shapes are components. Physics queries and events are raised on the entity event bus.
+
+### Rendering
+
+The Clyde renderer provides OpenGL-based 2D rendering. Sprites, overlays, shaders (GLSL), and a retained-mode UI system are all built in. Rendering code lives exclusively in `Robust.Client` and is never compiled into server or shared assemblies.
+
+### Prototypes
+
+Game data is defined in YAML files as **prototypes**. A prototype describes an entity template (its components and their default field values) or another data type (e.g. reagents, sounds, tiles). The prototype system loads and deserialises these files at startup, making data-driven content straightforward.
+
+## When to use Robust Toolbox
+
+Robust Toolbox is a good fit if you:
+
+- Are building a multiplayer game in C# and want built-in client-server networking.
+- Want an ECS architecture with a well-tested event bus and component system.
+- Are developing a game in the style of SS14 or forking SS14 content.
+- Need a singleplayer C# game with ECS, physics, and a rendering pipeline without writing all of it yourself.
+
+It is not a general-purpose engine and does not expose a visual editor. Development is code-first.
+
+## Core concepts
+
+<CardGroup cols={2}>
+  <Card title="ECS overview" icon="cubes" href="/core/ecs-overview">
+    Understand entities, components, and entity systems.
+  </Card>
+  <Card title="Entity systems" icon="gears" href="/core/entity-systems">
+    Write gameplay logic with the EntitySystem base class and event bus.
+  </Card>
+  <Card title="Components" icon="puzzle-piece" href="/core/components">
+    Define data-bearing components and attach them to entities.
+  </Card>
+  <Card title="Dependency injection" icon="sitemap" href="/core/ioc-dependency-injection">
+    Use the IoC container to wire engine and content services together.
+  </Card>
+</CardGroup>

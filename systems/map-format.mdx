@@ -1,0 +1,182 @@
+---
+title: "Map format"
+description: "The YAML-based map file format used by Robust Toolbox, covering sections, tile encoding, entity serialization, and runtime map management."
+---
+
+Map files are YAML documents. A single file represents one complete map, which may contain one or more tile grids and all the entities placed on them. The format is designed to be human-readable and Git-friendly; compression is expected to be handled by the VCS or transport layer (gzip typically achieves >90% compression on map files).
+
+<Note>
+Map files are UTF-8 encoded. Tile data is little-endian. Numbers are serialized with `CultureInfo.InvariantCulture`. Distances and coordinates are in meters. Angles are in radians.
+</Note>
+
+## Top-level structure
+
+```yaml
+meta:
+  format: 2
+  name: "Test Station"
+  author: "Station Mapper"
+  postmapinit: false
+
+tilemap:
+  0: Space
+  1: FloorSteel
+  2: FloorWood
+
+grids:
+  - settings:
+      tilesize: 1
+      chunksize: 16
+      snapsize: 1.0
+    chunks:
+      - ind: "0,0"
+        tiles: <base64-encoded tile data>
+
+entities:
+  - uid: 1
+    type: StationAnchor
+    components: []
+  - uid: 2
+    type: ChairWood
+    components:
+      - type: Transform
+        pos: "1,2"
+        parent: 1
+```
+
+## Sections
+
+### `meta`
+
+Basic metadata about the map file.
+
+| Field | Required | Description |
+|---|---|---|
+| `format` | Yes | Version identifier. Current version is `2`. |
+| `name` | No | Human-readable name for the map. |
+| `author` | No | Authorship information. |
+| `postmapinit` | No | Whether game-startup initialization (procedural generation, etc.) has already been applied. Defaults to `true` if omitted. Maps touched only via the map editor have this set to `false`. |
+
+### `tilemap`
+
+Numeric tile IDs are **not** stable across game versions. Every map file that contains grids must include a `tilemap` section that maps the integer IDs used in the binary tile data back to tile definition names.
+
+```yaml
+tilemap:
+  0: Space
+  1: FloorSteel
+  2: FloorWood
+  3: Lattice
+```
+
+The key is the integer tile ID as used in the chunk data; the value is the tile definition name registered in code.
+
+### `grids`
+
+An ordered sequence of grids. Each entry contains:
+
+- `settings` — Grid configuration:
+  - `tilesize` — Side length of one tile in world units (meters). Usually `1`.
+  - `chunksize` — Tile dimension of a square chunk. A value of `16` means each chunk is a 16×16 tile region.
+  - `snapsize` — Snap grid size as a float.
+- `chunks` — Sequence of chunk entries (see below).
+
+Each grid also has a **grid entity** serialized in the `entities` section like any other entity.
+
+### `entities`
+
+An ordered list of all entities in the map. Each entry is structurally similar to an `EntityPrototype` in YAML.
+
+| Field | Description |
+|---|---|
+| `uid` | Integer identifier used to cross-reference entities within this file. |
+| `type` | The `EntityPrototype` ID to base this entity on. |
+| `components` | List of component overrides, applied on top of the prototype's defaults. Works the same as prototype component inheritance. |
+
+Entity references (`EntityUid`) within component data are serialized as the integer `uid` of the target entity, or as YAML `null` if the referenced entity is not included in this map file (e.g. it lives on a different grid).
+
+## Chunk encoding
+
+Each entry in `chunks` has two fields:
+
+- `ind` — The chunk index as a string `"x,y"` in chunk-space coordinates.
+- `tiles` — Base64-encoded binary tile data.
+
+Tile data is a flat binary array, row-major order, with no gaps. Each tile is **4 bytes**:
+
+| Bytes | Type | Description |
+|---|---|---|
+| 0–1 | `ushort` (little-endian) | Tile ID, looked up via the `tilemap` section. |
+| 2–3 | `ushort` (little-endian) | Tile metadata / variant flags. |
+
+Total bytes per chunk: `chunksize × chunksize × 4`. For the default `chunksize` of `16`, that is `16 × 16 × 4 = 1024` bytes before Base64 encoding.
+
+## Blueprints
+
+A blueprint is simply a map file that contains exactly one grid. There is no separate blueprint format.
+
+## Runtime map management
+
+At runtime, maps and grids are managed through `SharedMapSystem` (the preferred API) and `IMapManager` (mostly kept for backwards compatibility).
+
+### MapId
+
+`MapId` is a lightweight integer handle that uniquely identifies a map within a session. `MapId.Nullspace` (value `0`) is the equivalent of `null` — entities with no map parent live here.
+
+```csharp
+// Prefer EntityUid/Entity<T> in new code; MapId is a legacy handle.
+var mapId = new MapId(1);
+bool isNullspace = mapId == MapId.Nullspace;
+```
+
+### Coordinate types
+
+Robust Toolbox has two coordinate structs that appear throughout gameplay code.
+
+**`MapCoordinates`** — an absolute position in map-space, independent of any entity.
+
+```csharp
+// Construct from world position + map
+var coords = new MapCoordinates(10f, 5f, mapId);
+
+// Check whether two positions are close
+bool near = coords.InRange(otherCoords, range: 3f);
+
+// Offset by a vector
+var shifted = coords.Offset(new Vector2(1f, 0f));
+```
+
+**`EntityCoordinates`** — a position defined relative to another entity's local space. This is the coordinate type used for entity transforms, because it naturally follows a parent when the parent moves.
+
+```csharp
+// Position relative to a grid entity
+var local = new EntityCoordinates(gridEntityUid, new Vector2(3f, 7f));
+
+// Offset in local space
+var moved = local.Offset(new Vector2(0f, 1f));
+
+// Convert to map-space (requires TransformSystem)
+var mapPos = transformSystem.ToMapCoordinates(local);
+```
+
+### Finding grids at runtime
+
+```csharp
+[Dependency] private readonly IMapManager _mapManager = default!;
+
+// Find the grid under a map position
+if (_mapManager.TryFindGridAt(mapCoords, out var gridUid, out var grid))
+{
+    // gridUid is the EntityUid of the found grid entity
+}
+
+// Enumerate all grids on a map
+foreach (var gridEnt in _mapManager.GetAllGrids(mapId))
+{
+    // gridEnt.Comp is MapGridComponent
+}
+
+// Find grids intersecting an AABB
+var results = new List<Entity<MapGridComponent>>();
+_mapManager.FindGridsIntersecting(mapId, worldAABB, ref results);
+```

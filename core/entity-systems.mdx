@@ -1,0 +1,276 @@
+---
+title: "Entity systems"
+description: "How to write EntitySystem subclasses in Robust Toolbox: lifecycle hooks, event subscriptions, raising events, and controlling update order."
+---
+
+Entity systems contain all gameplay logic. They operate on components attached to entities, and they communicate with each other through the `EntityEventBus`.
+
+## The EntitySystem base class
+
+All systems extend `EntitySystem`, which implements `IEntitySystem`.
+
+```csharp EntitySystem.cs
+public abstract partial class EntitySystem : IEntitySystem, IPostInjectInit
+{
+    // Pre-resolved dependencies available in every system
+    [Dependency] protected readonly EntityManager EntityManager = default!;
+    [Dependency] protected readonly ILogManager LogManager = default!;
+    [Dependency] protected readonly ILocalizationManager Loc = default!;
+
+    // A logger sawmill named after your system (e.g. "system.health")
+    public ISawmill Log { get; private set; } = default!;
+
+    // Ordering constraints — populated in the constructor
+    protected internal List<Type> UpdatesAfter { get; } = new();
+    protected internal List<Type> UpdatesBefore { get; } = new();
+
+    // When true, Update() runs on the client even when prediction is disabled
+    public bool UpdatesOutsidePrediction { get; protected internal set; }
+
+    public virtual void Initialize() { }
+    public virtual void Update(float frameTime) { }
+    public virtual void FrameUpdate(float frameTime) { }
+    public virtual void Shutdown() { /* unsubscribes all events */ }
+}
+```
+
+## Lifecycle methods
+
+<AccordionGroup>
+  <Accordion title="Initialize()">
+    Called once when the system is first created. Use this to subscribe to events, cache references, and do one-time setup. Always call `base.Initialize()`.
+
+    ```csharp
+    public override void Initialize()
+    {
+        base.Initialize();
+        SubscribeLocalEvent<HealthComponent, DamageEvent>(OnDamage);
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="Update(float frameTime)">
+    Called once per simulation tick. Use this for gameplay logic that must run in lockstep with the server (movement prediction, physics, etc.). Always call `base.Update(frameTime)`.
+
+    On the client, `Update` is only called during predicted ticks unless `UpdatesOutsidePrediction` is `true`.
+
+    ```csharp
+    public override void Update(float frameTime)
+    {
+        base.Update(frameTime);
+        // iterate all entities with a specific component
+        var query = EntityQueryEnumerator<RegenComponent, HealthComponent>();
+        while (query.MoveNext(out var uid, out var regen, out var health))
+        {
+            health.HitPoints = Math.Min(health.MaxHitPoints,
+                health.HitPoints + regen.RatePerSecond * frameTime);
+            Dirty(uid, health);
+        }
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="FrameUpdate(float frameTime)">
+    Called once per render frame, not per simulation tick. Use this for purely visual or audio effects that should update as smoothly as possible — it runs more often than `Update` and is not part of the simulation. Always call `base.FrameUpdate(frameTime)`.
+
+    ```csharp
+    public override void FrameUpdate(float frameTime)
+    {
+        base.FrameUpdate(frameTime);
+        // e.g. animate a sprite independently of tick rate
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="Shutdown()">
+    Called once when the system is being torn down. The base implementation automatically unsubscribes all events registered via `SubscribeLocalEvent` and `SubscribeNetworkEvent`, so you rarely need to override this. Always call `base.Shutdown()`.
+
+    ```csharp
+    public override void Shutdown()
+    {
+        base.Shutdown(); // unsubscribes everything
+        // release any other held resources here
+    }
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Subscribing to events
+
+Subscribe in `Initialize()`. Subscriptions are automatically cleaned up in `Shutdown()`.
+
+### Broadcast local events
+
+A broadcast event is delivered to all subscribers regardless of entity.
+
+```csharp
+// By value (most common)
+SubscribeLocalEvent<MyEvent>(OnMyEvent);
+
+private void OnMyEvent(MyEvent args) { ... }
+
+// By ref — handler can modify the event in place
+SubscribeLocalEvent<MyEvent>(OnMyEventRef);
+
+private void OnMyEventRef(ref MyEvent args) { ... }
+```
+
+### Directed component events
+
+A directed event targets a specific entity. The two-type overload fires only when the entity has `TComp`.
+
+```csharp
+// Only fires when the entity raising the event also has HealthComponent
+SubscribeLocalEvent<HealthComponent, DamageEvent>(OnDamage);
+
+private void OnDamage(EntityUid uid, HealthComponent health, ref DamageEvent args)
+{
+    health.HitPoints -= args.Amount;
+    Dirty(uid, health);
+}
+```
+
+### Network events
+
+```csharp
+// Receive a message that came from the network
+SubscribeNetworkEvent<ClientRequestEvent>(OnClientRequest);
+
+private void OnClientRequest(ClientRequestEvent args, EntitySessionEventArgs session) { ... }
+```
+
+### Handler ordering
+
+All `Subscribe*` methods accept optional `before` and `after` arrays to order handlers relative to other systems:
+
+```csharp
+SubscribeLocalEvent<DamageEvent>(
+    OnDamage,
+    before: new[] { typeof(DeathSystem) },
+    after:  new[] { typeof(ArmorSystem) });
+```
+
+## Raising events
+
+### Local events
+
+```csharp
+// Broadcast — all subscribers receive it
+RaiseLocalEvent(new MyGameEvent { Data = 42 });
+
+// Directed — only handlers for this entity's components fire
+RaiseLocalEvent(uid, new MyComponentEvent(), broadcast: false);
+
+// Directed + broadcast simultaneously
+RaiseLocalEvent(uid, new MyComponentEvent(), broadcast: true);
+
+// Queue for end-of-tick delivery
+QueueLocalEvent(new MyDeferredEvent());
+```
+
+### Network events
+
+```csharp
+// Send to all clients
+RaiseNetworkEvent(new SyncStateEvent { ... });
+
+// Send to one session
+RaiseNetworkEvent(new SyncStateEvent { ... }, session);
+
+// Send to one channel
+RaiseNetworkEvent(new SyncStateEvent { ... }, channel);
+
+// Send to all recipients in a filter
+RaiseNetworkEvent(new SyncStateEvent { ... }, filter, recordReplay: true);
+
+// Send to the client that controls a specific entity
+RaiseNetworkEvent(new SyncStateEvent { ... }, recipientUid);
+```
+
+## Controlling update order
+
+Use `UpdatesAfter` and `UpdatesBefore` to declare ordering constraints between systems. Populate them in the **constructor**, not in `Initialize`.
+
+```csharp ExampleSystem.cs
+public sealed class PhysicsSystem : EntitySystem
+{
+    public PhysicsSystem()
+    {
+        // This system must run after BroadphaseSystem
+        UpdatesAfter.Add(typeof(BroadphaseSystem));
+
+        // This system must run before ContactSystem
+        UpdatesBefore.Add(typeof(ContactSystem));
+    }
+}
+```
+
+## UpdatesOutsidePrediction
+
+By default, `Update()` is skipped on the client when prediction is disabled. Set `UpdatesOutsidePrediction = true` to make the system tick regardless.
+
+```csharp
+public sealed class AudioSystem : EntitySystem
+{
+    public AudioSystem()
+    {
+        // Audio must update every frame even without prediction
+        UpdatesOutsidePrediction = true;
+    }
+}
+```
+
+## Creating your first system
+
+<Steps>
+  <Step title="Create the class">
+    Create a new file and extend `EntitySystem`. The name should end in `System` — the logger sawmill is auto-derived from the class name.
+
+    ```csharp MyFeatureSystem.cs
+    using Robust.Shared.GameObjects;
+
+    public sealed class MyFeatureSystem : EntitySystem
+    {
+    }
+    ```
+  </Step>
+
+  <Step title="Override Initialize and subscribe to events">
+    ```csharp MyFeatureSystem.cs
+    public override void Initialize()
+    {
+        base.Initialize();
+        SubscribeLocalEvent<MyComponent, UseInHandEvent>(OnUseInHand);
+    }
+    ```
+  </Step>
+
+  <Step title="Implement the handler">
+    ```csharp MyFeatureSystem.cs
+    private void OnUseInHand(EntityUid uid, MyComponent comp, UseInHandEvent args)
+    {
+        Log.Info($"Entity {uid} was used in hand.");
+        comp.UseCount++;
+        Dirty(uid, comp);
+    }
+    ```
+  </Step>
+
+  <Step title="Add an Update loop if needed">
+    ```csharp MyFeatureSystem.cs
+    public override void Update(float frameTime)
+    {
+        base.Update(frameTime);
+        var query = EntityQueryEnumerator<MyComponent>();
+        while (query.MoveNext(out var uid, out var comp))
+        {
+            // per-tick logic here
+        }
+    }
+    ```
+  </Step>
+</Steps>
+
+<Tip>
+  Entity systems are instantiated and dependency-injected by the `EntitySystemManager`. You do not need to register them manually — the engine discovers them via reflection.
+</Tip>

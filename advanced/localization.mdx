@@ -1,0 +1,198 @@
+---
+title: "Localization"
+description: "Translate your game using RobustToolbox's Project Fluent-based localization system: defining strings in .ftl files, using Loc.GetString, entity names, and parameterized messages."
+---
+
+RobustToolbox uses [Project Fluent](https://projectfluent.org/) for localization. Fluent is a translation system designed to handle the natural complexity of human languages — grammatical gender, plurals, and context-dependent phrasing — without requiring programmers to handle each case manually.
+
+## How it works
+
+Localization data lives in `.ftl` files stored under `/Locale/<culture-code>/` in your resource pack. The `LocalizationManager` loads these files and registers them with a Fluent `FluentBundle`. When you call `Loc.GetString("my-message-id")`, the manager looks up the message by its identifier in the active culture's bundle and formats it.
+
+Fluent files are discovered automatically — all `.ftl` files anywhere under `/Locale/en-US/` (or another culture directory) are loaded.
+
+## Defining strings in `.ftl` files
+
+Fluent messages use a simple key-value syntax. The identifier appears at the start of a line with no indentation; the value follows the `=` sign.
+
+```fluent
+# /Locale/en-US/ui/hud.ftl
+
+# Simple message — no parameters
+hud-health-label = Health
+
+# Message with a single variable
+hud-health-value = { $current } / { $max } HP
+
+# Message with plural selection
+items-in-inventory =
+    { $count ->
+        [one]   { $count } item
+       *[other] { $count } items
+    }
+
+# Message with an attribute (used for entity descriptions)
+ent-Lantern =
+    .name = Lantern
+    .desc = A simple oil lantern that provides light.
+    .suffix = Powered
+```
+
+<Tip>
+  Keep all messages for a feature together in a single `.ftl` file named after that feature (e.g., `hud.ftl`, `inventory.ftl`). This makes it easy for translators to find context for each string.
+</Tip>
+
+## Using `Loc.GetString` in C#
+
+The `Loc` static class is a convenience wrapper around `ILocalizationManager`. Inject `ILocalizationManager` directly in systems for better testability; use `Loc` in static helpers where injection isn't available.
+
+### Simple string lookup
+
+```csharp
+using Robust.Shared.Localization;
+
+// Static helper — resolved from the IoC container on the calling thread
+string label = Loc.GetString("hud-health-label");
+// → "Health"
+```
+
+### Parameterized messages
+
+Pass named arguments as `(string name, object value)` tuples:
+
+```csharp
+// Single parameter
+string health = Loc.GetString("hud-health-value",
+    ("current", currentHp),
+    ("max", maxHp));
+// → "73 / 100 HP"
+
+// Multiple parameters
+string countStr = Loc.GetString("items-in-inventory",
+    ("count", inventory.Count));
+// → "1 item" or "5 items" depending on count
+```
+
+### Using `ILocalizationManager` in a system
+
+```csharp
+public sealed class HudSystem : EntitySystem
+{
+    [Dependency] private readonly ILocalizationManager _loc = default!;
+
+    public string FormatHealth(int current, int max)
+    {
+        return _loc.GetString("hud-health-value",
+            ("current", current),
+            ("max", max));
+    }
+
+    public bool HasTranslation(string messageId)
+    {
+        return _loc.HasString(messageId);
+    }
+}
+```
+
+`ILocalizationManager.GetString` logs a warning and returns the message ID itself when the ID is not found. Use `TryGetString` to silently handle missing messages:
+
+```csharp
+if (_loc.TryGetString("optional-hint", out var hint))
+{
+    ShowHint(hint);
+}
+```
+
+## Entity localization
+
+Entity prototypes are localized using Fluent message **attributes**. The `LocalizationManager` reads `ent-<PrototypeId>` messages and extracts `.name`, `.desc`, and `.suffix` attributes plus any custom attributes you define:
+
+```fluent
+# /Locale/en-US/entities/items.ftl
+
+ent-FlashlightLantern =
+    .name = Flashlight
+    .desc = A battery-powered handheld flashlight.
+    .suffix = (Battery)
+
+ent-CandleLight =
+    .name = Candle
+    .desc = Provides a small amount of warm light. Flammable.
+```
+
+Retrieve entity localization data in C# with `ILocalizationManager.GetEntityData`:
+
+```csharp
+EntityLocData data = _loc.GetEntityData("FlashlightLantern");
+
+string name   = data.Name;    // "Flashlight"
+string desc   = data.Desc;    // "A battery-powered handheld flashlight."
+string suffix = data.Suffix!; // "(Battery)"
+
+// Custom attributes defined in the .ftl are available in Attributes
+if (data.Attributes.TryGetValue("gender", out var gender))
+{
+    // use gender for grammar
+}
+```
+
+`EntityLocData` is a record with the following fields:
+
+| Field | Type | Description |
+|---|---|---|
+| `Name` | `string` | Localized entity name (`.name` attribute). |
+| `Desc` | `string` | Localized entity description (`.desc` attribute). |
+| `Suffix` | `string?` | Editor-visible suffix (`.suffix` attribute), or `null`. |
+| `Attributes` | `ImmutableDictionary<string, string>` | Any additional attributes (e.g., `.gender`, `.proper`). |
+
+<Tip>
+  Always define `.name` and `.desc` for every entity prototype that players interact with. Missing entries fall back to the prototype ID, which is rarely human-readable.
+</Tip>
+
+## Culture management
+
+The active culture is set from `CVars.LocCultureName` at startup by `LocalizationManager.SetDefaultCulture()`. You can load additional cultures and set fallbacks at runtime:
+
+```csharp
+// Load a culture and set it as the active one
+var culture = CultureInfo.GetCultureInfo("de-DE");
+_loc.SetCulture(culture);
+
+// Set fallback cultures — used when a message is missing in the primary culture
+_loc.SetFallbackCluture(CultureInfo.GetCultureInfo("en-US"));
+```
+
+Fluent files are loaded from `/Locale/<culture.Name>/` (e.g., `/Locale/de-DE/`). If a message exists in the fallback culture but not the primary, the fallback value is used transparently.
+
+## Adding custom Fluent functions
+
+Fluent supports calling C# functions from within message patterns. Register functions per-culture:
+
+```csharp
+_loc.AddFunction(
+    culture: CultureInfo.GetCultureInfo("en-US"),
+    name: "ENTITY-NAME",
+    function: (args, namedArgs) =>
+    {
+        // args[0] is the entity UID passed from Fluent
+        var uid = (EntityUid)(int)(FluentNumber)args[0];
+        return new FluentString(EntityManager
+            .GetComponent<MetaDataComponent>(uid).EntityName);
+    });
+```
+
+Then in a `.ftl` file:
+
+```fluent
+pickup-message = You picked up { ENTITY-NAME($entity) }.
+```
+
+## Reloading localizations
+
+During development, reload all `.ftl` files without restarting:
+
+```csharp
+_loc.ReloadLocalizations();
+```
+
+This re-reads all files from disk and flushes the entity name cache, making it easy to iterate on translations without a full restart.

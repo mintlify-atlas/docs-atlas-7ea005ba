@@ -1,0 +1,272 @@
+---
+title: "Components"
+description: "How to define, register, and use components in Robust Toolbox: the Component base class, DataField, networking with ComponentState, and the component lifecycle."
+---
+
+Components are pure data containers attached to entities. They describe what an entity **is** and what it **has**, while all logic lives in [entity systems](/core/entity-systems).
+
+<Warning>
+  Components should contain **only data** — fields and simple properties. Do not put gameplay logic, loops, or side effects inside a component. All behavior belongs in an `EntitySystem`.
+</Warning>
+
+## The Component base class
+
+Extend `Component` to define a new component. Components implicitly support YAML serialization via `[ImplicitDataDefinitionForInheritors]`.
+
+```csharp Component.cs
+[Reflect(false)]
+[ImplicitDataDefinitionForInheritors]
+public abstract partial class Component : IComponent
+{
+    // Whether changes are synced to clients over the network
+    public bool NetSyncEnabled { get; set; } = true;
+
+    // Current lifecycle stage of this component
+    public ComponentLifeStage LifeStage { get; internal set; }
+
+    // Computed lifecycle flags
+    public bool Initialized => LifeStage >= ComponentLifeStage.Initializing;
+    public bool Running     => LifeStage is >= ComponentLifeStage.Starting
+                                         and <= ComponentLifeStage.Stopping;
+    public bool Deleted     => LifeStage >= ComponentLifeStage.Removing;
+}
+```
+
+## Registering a component
+
+Apply `[RegisterComponent]` to make the component discoverable by the engine at startup. Without this attribute the engine will not recognize the type.
+
+```csharp HealthComponent.cs
+using Robust.Shared.GameObjects;
+using Robust.Shared.Serialization.Manager.Attributes;
+
+[RegisterComponent]
+public sealed partial class HealthComponent : Component
+{
+    [DataField]
+    public float MaxHitPoints = 100f;
+
+    [DataField]
+    public float HitPoints = 100f;
+}
+```
+
+<Note>
+  `[DataField]` marks a field or property as serializable from YAML entity prototypes. The field name in YAML matches the C# field name unless you pass a custom name: `[DataField("max_hp")]`.
+</Note>
+
+### ComponentProtoName
+
+By default the component's prototype name is derived from the class name (stripping the `Component` suffix). Override it with `[ComponentProtoName]`:
+
+```csharp
+[RegisterComponent]
+[ComponentProtoName("HP")] // referenced as "HP:" in YAML
+public sealed partial class HealthComponent : Component { ... }
+```
+
+### UnsavedComponent
+
+Mark runtime-only components with `[UnsavedComponent]` to exclude them from map saves:
+
+```csharp
+[RegisterComponent]
+[UnsavedComponent] // not persisted to the map file
+public sealed partial class ActiveEffectComponent : Component { ... }
+```
+
+## A minimal component example
+
+```csharp StaminaComponent.cs
+using Robust.Shared.GameObjects;
+using Robust.Shared.Serialization.Manager.Attributes;
+
+[RegisterComponent]
+public sealed partial class StaminaComponent : Component
+{
+    /// <summary>Maximum stamina points.</summary>
+    [DataField]
+    public float Max = 100f;
+
+    /// <summary>Current stamina points. Not serialized — computed at runtime.</summary>
+    public float Current;
+
+    /// <summary>Rate of stamina recovery per second.</summary>
+    [DataField]
+    public float RegenRate = 5f;
+}
+```
+
+In a prototype YAML file:
+
+```yaml player.yml
+- type: entity
+  id: PlayerCharacter
+  components:
+    - type: Stamina
+      max: 120
+      regenRate: 8
+```
+
+## Networking with ComponentState
+
+To sync a component's data from server to clients, apply `[NetworkedComponent]` and implement `GetComponentState` / `HandleComponentState` in the system. The engine calls these automatically each tick when the component is dirty.
+
+```csharp HealthComponent.cs
+using Robust.Shared.GameObjects;
+using Robust.Shared.GameStates;
+using Robust.Shared.Serialization.Manager.Attributes;
+
+[RegisterComponent]
+[NetworkedComponent]
+public sealed partial class HealthComponent : Component
+{
+    [DataField]
+    public float MaxHitPoints = 100f;
+
+    public float HitPoints = 100f;
+}
+
+// The state record sent over the network
+[Serializable, NetSerializable]
+public sealed class HealthComponentState : ComponentState
+{
+    public float HitPoints;
+    public float MaxHitPoints;
+
+    public HealthComponentState(float hp, float maxHp)
+    {
+        HitPoints = hp;
+        MaxHitPoints = maxHp;
+    }
+}
+```
+
+```csharp HealthSystem.cs
+public sealed class HealthSystem : EntitySystem
+{
+    public override void Initialize()
+    {
+        base.Initialize();
+        SubscribeLocalEvent<HealthComponent, ComponentGetState>(OnGetState);
+        SubscribeLocalEvent<HealthComponent, ComponentHandleState>(OnHandleState);
+    }
+
+    private void OnGetState(EntityUid uid, HealthComponent comp, ref ComponentGetState args)
+    {
+        args.State = new HealthComponentState(comp.HitPoints, comp.MaxHitPoints);
+    }
+
+    private void OnHandleState(EntityUid uid, HealthComponent comp, ref ComponentHandleState args)
+    {
+        if (args.Current is HealthComponentState state)
+        {
+            comp.HitPoints = state.HitPoints;
+            comp.MaxHitPoints = state.MaxHitPoints;
+        }
+    }
+}
+```
+
+To trigger a network sync, call `Dirty` from a system:
+
+```csharp
+// Mark the component dirty — the engine will sync it to clients this tick
+EntityManager.Dirty(uid, health);
+
+// Shorthand when you already have an Entity<T>
+Dirty(entity);
+```
+
+## Adding, removing, and querying components via IEntityManager
+
+```csharp
+// Add a component
+var health = AddComp<HealthComponent>(uid);
+
+// Check for a component
+bool hasHealth = HasComp<HealthComponent>(uid);
+
+// Get a component (throws if missing)
+var health = Comp<HealthComponent>(uid);
+
+// Try-get pattern
+if (TryComp<HealthComponent>(uid, out var health))
+{
+    health.HitPoints -= 10f;
+    Dirty(uid, health);
+}
+
+// Remove a component
+RemComp<HealthComponent>(uid);
+
+// Iterate all entities with a component
+var query = EntityQueryEnumerator<HealthComponent>();
+while (query.MoveNext(out var uid, out var health))
+{
+    // ...
+}
+```
+
+## Component lifecycle
+
+The `ComponentLifeStage` enum tracks where in its life a component is. The engine fires the corresponding events as a component transitions through stages.
+
+```csharp Component.cs
+public enum ComponentLifeStage : byte
+{
+    PreAdd      = 0,  // just allocated
+    Adding,           // being added to an entity
+    Added,            // added, not yet initialized
+    Initializing,
+    Initialized,
+    Starting,
+    Running,          // fully active
+    Stopping,
+    Stopped,
+    Removing,
+    Deleted,
+}
+```
+
+Systems respond to lifecycle transitions by subscribing to the corresponding events:
+
+| Event | When it fires |
+|---|---|
+| `ComponentAdd` | Component has been added to the entity. |
+| `ComponentInit` | All components on the entity have been added. State from prototypes is available but other components may not be initialized yet. |
+| `ComponentStartup` | All components are initialized. Safe to read other components. |
+| `ComponentShutdown` | Component is shutting down (may happen before removal). |
+| `ComponentRemove` | Component is about to be freed. Last chance to clean up. |
+
+```csharp
+public override void Initialize()
+{
+    base.Initialize();
+    SubscribeLocalEvent<HealthComponent, ComponentInit>(OnHealthInit);
+    SubscribeLocalEvent<HealthComponent, ComponentStartup>(OnHealthStartup);
+    SubscribeLocalEvent<HealthComponent, ComponentShutdown>(OnHealthShutdown);
+    SubscribeLocalEvent<HealthComponent, ComponentRemove>(OnHealthRemove);
+}
+
+private void OnHealthInit(EntityUid uid, HealthComponent comp, ComponentInit args)
+{
+    // Set defaults that depend on DataField values
+    comp.HitPoints = comp.MaxHitPoints;
+}
+
+private void OnHealthStartup(EntityUid uid, HealthComponent comp, ComponentStartup args)
+{
+    // Other components are now fully initialized
+}
+
+private void OnHealthShutdown(EntityUid uid, HealthComponent comp, ComponentShutdown args)
+{
+    // Clean up timers, subscriptions, etc.
+}
+
+private void OnHealthRemove(EntityUid uid, HealthComponent comp, ComponentRemove args)
+{
+    // Component is about to be deleted
+}
+```

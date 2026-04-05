@@ -1,0 +1,195 @@
+---
+title: "Project structure"
+description: "The three-assembly split, the Resources directory, and how content code references the engine."
+---
+
+A Robust Toolbox project is divided into a small number of assemblies that mirror the server/client/shared distinction built into the engine. Understanding this split is essential for writing correct networked game code.
+
+## The three content assemblies
+
+A typical multiplayer project contains three content assemblies, each referencing the corresponding engine assembly:
+
+| Content assembly | Engine assembly | Where it runs |
+|---|---|---|
+| `Content.Shared` | `Robust.Shared` | Server and client |
+| `Content.Server` | `Robust.Server` | Server only |
+| `Content.Client` | `Robust.Client` | Client only |
+
+The engine enforces this separation at load time. The server loads `Content.Shared` and `Content.Server`. The client loads `Content.Shared` and `Content.Client`. Code in `Content.Server` is never sent to or executed on the client, and vice versa.
+
+<Tip>
+  Put as much game logic as possible in `Content.Shared`. Shared systems run on both sides, which enables client-side prediction and reduces duplicated code.
+</Tip>
+
+### Robust.Shared
+
+`Robust.Shared` contains all engine code that is safe to run on both server and client:
+
+- The ECS core: `EntityManager`, `EntitySystem`, component registration, and the event bus.
+- The IoC container (`IoCManager`).
+- The prototype system and YAML serialisation.
+- Shared math types (`Vector2`, `Box2`, angles, transforms).
+- Configuration variables (`CVars`).
+- Shared networking types (`NetEntity`, component state definitions).
+- The resource manager (`IResourceManager`), which abstracts over the mounted `Resources/` directories.
+
+### Robust.Server
+
+`Robust.Server` contains server-only engine code:
+
+- The game loop and tick scheduling.
+- The authoritative physics simulation.
+- Player session management.
+- Map loading and serialisation.
+- `ServerOptions` — configures assembly loading, prototype directory (`/Prototypes/`), assembly directory (`/Assemblies/`), and sandboxing.
+
+Content code starts the server by calling `Robust.Server.ContentStart.StartLibrary(args, options)` and passing a `ServerOptions` instance.
+
+### Robust.Client
+
+`Robust.Client` contains client-only engine code:
+
+- The Clyde OpenGL renderer.
+- The UI system (control tree and XAML support).
+- Input handling (keyboard, mouse, controller).
+- Audio playback.
+- `GameControllerOptions` — configures the window title, user data directory, config file name, splash logo, and window icon set.
+
+Content code starts the client by calling `Robust.Client.ContentStart.StartLibrary(args, options)` and passing a `GameControllerOptions` instance.
+
+## Directory layout
+
+A typical template project looks like this:
+
+```text
+MyGame/
+├── RobustToolbox/               # Engine submodule (do not edit directly)
+│   ├── Robust.Shared/
+│   ├── Robust.Server/
+│   ├── Robust.Client/
+│   └── Resources/               # Engine-level resources (fonts, shaders, engine prototypes)
+│       ├── EngineFonts/
+│       ├── EnginePrototypes/
+│       ├── Shaders/
+│       └── Textures/
+├── Content.Shared/              # Shared game logic (runs on both sides)
+│   └── HelloWorldSystem.cs
+├── Content.Server/              # Server-only game logic
+│   └── EntryPoint.cs
+├── Content.Client/              # Client-only game logic
+│   └── EntryPoint.cs
+└── Resources/                   # Content resources (merged with engine resources at runtime)
+    ├── Prototypes/              # YAML entity and data prototypes (.yml)
+    ├── Textures/                # Sprite sheets and icons
+    ├── Audio/                   # Sound effects and music
+    ├── Locale/                  # Fluent localisation files (.ftl)
+    └── Maps/                    # Serialised map files (.yml)
+```
+
+<Tip>
+  The engine mounts both `RobustToolbox/Resources/` and your content `Resources/` directory at startup. Paths within the virtual file system always start with `/` (e.g. `/Prototypes/Entities/`, `/Textures/Objects/`). Use `.yml` extensions for prototype files — the engine does not load `.yaml` files.
+</Tip>
+
+## The Resources directory
+
+The `Resources/` directory is the content-addressable virtual file system your game sees at runtime. The engine mounts directories into this virtual root; content resources overlay engine resources, so you can override engine defaults.
+
+Key subdirectories:
+
+- **`Prototypes/`** — YAML prototype definitions. All `.yml` files here are scanned recursively at startup. The prototype directory is configurable via `ServerOptions.PrototypeDirectory` (default `/Prototypes/`) and `GameControllerOptions.PrototypeDirectory`.
+- **`Textures/`** — Sprite sheets, icons, and other image assets referenced by RSI (Robust Sprite Interface) metadata files.
+- **`Audio/`** — Sound effects and music tracks.
+- **`Locale/`** — Fluent (`.ftl`) localisation files.
+- **`Maps/`** — Serialised map files loaded by the map loader.
+
+## How content references the engine
+
+Content assemblies reference the engine via `ProjectReference` in their `.csproj` files, pointing to the engine submodule:
+
+```xml
+<!-- Content.Server/Content.Server.csproj -->
+<ItemGroup>
+  <ProjectReference Include="../RobustToolbox/Robust.Server/Robust.Server.csproj" />
+  <ProjectReference Include="../Content.Shared/Content.Shared.csproj" />
+</ItemGroup>
+```
+
+The engine discovers content assemblies by scanning for assemblies whose name starts with the configured `ContentModulePrefix` (default `Content.`). All entity systems, components, and IoC registrations in those assemblies are registered automatically.
+
+<Tip>
+  Never add a project reference from `Content.Shared` to `Content.Server` or `Content.Client`. Shared code must compile without knowledge of either side. Server and client assemblies reference shared, not the other way around.
+</Tip>
+
+## Configuration variables (CVars)
+
+Robust Toolbox uses a typed configuration variable system (`IConfigurationManager`) for runtime settings that are readable and writable by both code and players. CVars are defined as static `CVarDef<T>` fields in classes annotated with `[CVarDefs]`.
+
+### Defining a CVar
+
+```csharp
+[CVarDefs]
+public static class MyCVars
+{
+    // string  = CVar name (dot-separated)
+    // default = default value
+    // CVar    = flags (ARCHIVE saves to disk, REPLICATED syncs to clients, CLIENTONLY, SERVERONLY, etc.)
+    public static readonly CVarDef<int>   MaxPlayers  = CVarDef.Create("game.max_players",  16,    CVar.SERVERONLY);
+    public static readonly CVarDef<float> MoveSpeed   = CVarDef.Create("game.move_speed",   5f,    CVar.REPLICATED | CVar.ARCHIVE);
+    public static readonly CVarDef<bool>  EnableFriendlyFire = CVarDef.Create("game.friendly_fire", false, CVar.REPLICATED);
+}
+```
+
+### Reading and writing CVars
+
+```csharp
+[Dependency] private readonly IConfigurationManager _cfg = default!;
+
+// Read a CVar value
+int maxPlayers = _cfg.GetCVar(MyCVars.MaxPlayers);
+float speed = _cfg.GetCVar(MyCVars.MoveSpeed);
+
+// Write a CVar value
+_cfg.SetCVar(MyCVars.MoveSpeed, 8f);
+
+// Subscribe to changes
+_cfg.OnValueChanged(MyCVars.MoveSpeed, newSpeed =>
+{
+    Log.Info($"Move speed changed to {newSpeed}");
+}, invokeImmediately: true); // true = call callback immediately with current value
+```
+
+### CVar flags
+
+| Flag | Behavior |
+|---|---|
+| `CVar.NONE` | Default — not persisted, not replicated |
+| `CVar.ARCHIVE` | Saved to the config TOML file |
+| `CVar.REPLICATED` | Server sends current value to clients on connect; clients cannot change it |
+| `CVar.CLIENTONLY` | Only meaningful on the client |
+| `CVar.SERVERONLY` | Only meaningful on the server |
+| `CVar.SECURE` | Not exposed via the dev console to unauthorized users |
+
+<Tip>
+  The engine defines its own CVars in `Robust.Shared.CVars` (e.g., `CVars.NetPredict`, `CVars.LocCultureName`). Read these to understand how the engine's own behavior can be tuned at runtime.
+</Tip>
+
+## Singleplayer projects
+
+The singleplayer template omits `Content.Server` and runs both game logic and rendering in a single process. The assembly split still applies conceptually — shared code is still separate — but there is no network layer and no dedicated server process.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="ECS overview" icon="cubes" href="/core/ecs-overview">
+    Learn how entities, components, and systems fit together.
+  </Card>
+  <Card title="Prototypes" icon="database" href="/systems/prototypes">
+    Define entity templates and data types in YAML.
+  </Card>
+  <Card title="Networking" icon="network-wired" href="/networking/overview">
+    Understand how component state crosses the client-server boundary.
+  </Card>
+  <Card title="Dependency injection" icon="sitemap" href="/core/ioc-dependency-injection">
+    Register and resolve services with the IoC container.
+  </Card>
+</CardGroup>

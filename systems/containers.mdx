@@ -1,0 +1,178 @@
+---
+title: "Containers"
+description: "Logical groupings of entities inside another entity. Learn how to create containers, insert and remove entities, and handle container events."
+---
+
+Containers are a way to logically attach entities to a parent entity without placing them in the physical world. An entity inside a container is re-parented to the owner, hidden from the broadphase, and flagged with `MetaDataFlags.InContainer`. Classic examples include inventory slots, storage bags, and machine input ports.
+
+## Core types
+
+### ContainerManagerComponent
+
+`ContainerManagerComponent` is added to any entity that owns containers. It holds a dictionary of `BaseContainer` instances keyed by a string ID you choose when the container is created.
+
+```csharp
+// Component proto name: "ContainerContainer"
+public sealed partial class ContainerManagerComponent : Component
+{
+    [DataField]
+    public Dictionary<string, BaseContainer> Containers = new();
+}
+```
+
+You do not need to add this component manually — `SharedContainerSystem.EnsureContainer<T>` adds it automatically.
+
+### BaseContainer subtypes
+
+The two common subtypes of `BaseContainer` are:
+
+| Type | Behavior |
+|---|---|
+| `ContainerSlot` | Holds exactly one entity. |
+| `Container` | Holds any number of entities. |
+
+Both expose `ContainedEntities`, `ShowContents` (transparency), and `OccludesLight`.
+
+## Creating containers
+
+Use `SharedContainerSystem` inside an entity system. Call `EnsureContainer<T>` from `ComponentInit` so the container is always present:
+
+```csharp
+public sealed class StorageSystem : EntitySystem
+{
+    [Dependency] private readonly SharedContainerSystem _containers = default!;
+
+    public override void Initialize()
+    {
+        SubscribeLocalEvent<StorageComponent, ComponentInit>(OnInit);
+    }
+
+    private void OnInit(EntityUid uid, StorageComponent comp, ComponentInit args)
+    {
+        // Creates the container if it doesn't already exist.
+        comp.ItemSlot = _containers.EnsureContainer<Container>(uid, "storage");
+    }
+}
+```
+
+## Inserting and removing entities
+
+All mutations go through `SharedContainerSystem`:
+
+```csharp
+[Dependency] private readonly SharedContainerSystem _containers = default!;
+
+public bool TryInsert(EntityUid container, EntityUid item)
+{
+    if (!_containers.TryGetContainer(container, "storage", out var slot))
+        return false;
+
+    return _containers.Insert(item, slot);
+}
+
+public bool TryRemove(EntityUid container, EntityUid item)
+{
+    if (!_containers.TryGetContainer(container, "storage", out var slot))
+        return false;
+
+    return _containers.Remove(item, slot);
+}
+
+// Force-eject everything
+public void EmptyStorage(EntityUid container)
+{
+    if (!_containers.TryGetContainer(container, "storage", out var slot))
+        return;
+
+    _containers.EmptyContainer(slot, force: true);
+}
+```
+
+### Checking containment
+
+```csharp
+// Is this entity directly inside any container?
+bool inContainer = _containers.IsEntityInContainer(itemUid);
+
+// Is this entity, or any of its ancestors, inside a container?
+bool deepCheck = _containers.IsEntityOrParentInContainer(itemUid);
+
+// Which container is this entity in?
+if (_containers.TryGetContainingContainer(itemUid, out var parentContainer))
+{
+    Logger.Info($"Inside container '{parentContainer.ID}' on {parentContainer.Owner}");
+}
+```
+
+## Container events
+
+The engine raises directed events on the **container owner** when entities are inserted or removed.
+
+### EntInsertedIntoContainerMessage
+
+Raised after an entity has been re-parented into the container. `OldParent` holds the entity's previous parent.
+
+```csharp
+public override void Initialize()
+{
+    SubscribeLocalEvent<StorageComponent, EntInsertedIntoContainerMessage>(OnInserted);
+}
+
+private void OnInserted(EntityUid uid, StorageComponent comp, EntInsertedIntoContainerMessage args)
+{
+    // args.Entity    — entity that was inserted
+    // args.Container — the BaseContainer it went into
+    // args.OldParent — previous parent entity
+    Logger.Info($"{args.Entity} was inserted into {args.Container.ID}");
+}
+```
+
+### EntRemovedFromContainerMessage
+
+Raised after an entity has been removed from the container.
+
+```csharp
+SubscribeLocalEvent<StorageComponent, EntRemovedFromContainerMessage>(OnRemoved);
+
+private void OnRemoved(EntityUid uid, StorageComponent comp, EntRemovedFromContainerMessage args)
+{
+    Logger.Info($"{args.Entity} left {args.Container.ID}");
+}
+```
+
+## Declaring containers in YAML
+
+Containers can be pre-declared on an entity prototype so they are deserialized from map files correctly:
+
+```yaml
+- type: entity
+  id: Locker
+  name: locker
+  components:
+    - type: ContainerContainer
+      containers:
+        entity_storage:
+          !type:Container
+          showEnts: false
+          occludesLight: true
+          ents: []
+```
+
+## Visibility helpers
+
+Containers can be transparent (`ShowContents: true`) or opaque. Several helpers check whether two entities can "see" each other through container hierarchies:
+
+```csharp
+// True if both are in no container, or in the same container.
+bool sameContainer = _containers.IsInSameOrNoContainer(userEnt, otherEnt);
+
+// True if both share a container, or one contains the other.
+bool sameOrParent = _containers.IsInSameOrParentContainer(userEnt, otherEnt);
+
+// True if both share a container, or any intervening container is transparent.
+bool canSee = _containers.IsInSameOrTransparentContainer(userEnt, otherEnt);
+```
+
+<Warning>
+Container inserts and removes are replicated to clients, but client-side prediction that modifies containers needs careful handling. Avoid inserting or removing entities inside predicted systems unless you fully understand the state-application order, or you may see ghost entities or incorrect inventories on the client.
+</Warning>

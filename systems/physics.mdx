@@ -1,0 +1,238 @@
+---
+title: "Physics"
+description: "Box2D-based rigid body physics in Robust Toolbox: body types, fixtures, collision layers, queries, and collision events."
+---
+
+Robust Toolbox uses a modified Box2D physics engine exposed through `SharedPhysicsSystem` and `FixtureSystem`. Physics runs in shared code (both server and client), which is a prerequisite for client-side prediction.
+
+<Note>
+Physics simulation runs on both server and client in shared systems. Keep physics-affecting logic in shared code and make sure any state you modify is networked, or prediction will desync.
+</Note>
+
+## PhysicsComponent
+
+`PhysicsComponent` is the rigid body component. Add it to an entity to make it participate in physics simulation.
+
+```yaml
+- type: entity
+  id: BarrelSteel
+  components:
+    - type: Physics
+      bodyType: Dynamic
+      fixedRotation: false
+      linearDamping: 0.2
+      angularDamping: 0.2
+```
+
+### BodyType
+
+The `BodyType` enum controls how the engine treats the body during simulation.
+
+| Value | Description |
+|---|---|
+| `Kinematic` | Moved manually each tick; forces are reset every tick. Does not respond to forces but can push dynamic bodies. |
+| `KinematicController` | Like `Kinematic` but cannot push anything at all. Intended for character controllers. |
+| `Static` | Infinite mass, immovable. Collides with others and raises collision events. Use for level geometry. |
+| `Dynamic` | Responds to forces and impulses. Raises collision events. Use for movable objects. |
+
+### Key properties
+
+| Property | Type | Description |
+|---|---|---|
+| `BodyType` | `BodyType` | Static, Dynamic, Kinematic, or KinematicController. |
+| `CanCollide` | `bool` | When false, the body is entirely excluded from collision processing. |
+| `FixedRotation` | `bool` | Prevents angular velocity. Default `true`. |
+| `LinearDamping` | `float` | Velocity reduction per tick. Default `0.2`. |
+| `AngularDamping` | `float` | Angular velocity reduction per tick. Default `0.2`. |
+| `LinearVelocity` | `Vector2` | Current velocity in m/s (relative to parent). |
+| `AngularVelocity` | `float` | Current angular velocity in radians/s. |
+| `Mass` | `float` | Derived from fixtures (0 for Static/Kinematic bodies). |
+| `Force` | `Vector2` | Accumulated force in Newtons applied this tick. |
+| `Torque` | `float` | Accumulated torque in N·m applied this tick. |
+
+Mutations to `PhysicsComponent` must go through `SharedPhysicsSystem` — most properties have restricted setters.
+
+## FixturesComponent and shapes
+
+Collision shapes are stored in `FixturesComponent` as a dictionary of named `Fixture` entries. Each fixture has its own collision layer, mask, density, friction, and restitution.
+
+```yaml
+- type: entity
+  id: BarrelSteel
+  components:
+    - type: Fixtures
+      fixtures:
+        fix1:
+          shape:
+            !type:PhysShapeCircle
+            radius: 0.4
+          density: 100
+          hard: true
+          mask:
+            - MobMask
+          layer:
+            - MobLayer
+```
+
+To add a fixture at runtime, use `FixtureSystem.TryCreateFixture`:
+
+```csharp
+[Dependency] private readonly FixtureSystem _fixtures = default!;
+
+public void AddBoxFixture(EntityUid uid)
+{
+    var shape = new PhysShapeAabb(new Box2(-0.25f, -0.25f, 0.25f, 0.25f));
+
+    _fixtures.TryCreateFixture(
+        uid,
+        shape,
+        id: "fix1",
+        density: PhysicsConstants.DefaultDensity, // 1f kg/m²
+        hard: true,
+        collisionLayer: (int) CollisionGroup.MobLayer,
+        collisionMask:  (int) CollisionGroup.MobMask,
+        friction: PhysicsConstants.DefaultContactFriction, // 0.4f
+        restitution: PhysicsConstants.DefaultRestitution   // 0f
+    );
+}
+```
+
+### Physics constants
+
+```csharp
+public static class PhysicsConstants
+{
+    public const float LinearSlop    = 0.005f;   // Minimum position buffer distance
+    public const float PolygonRadius = 2 * LinearSlop; // Skin radius for polygon shapes
+    public const byte  MaxPolygonVertices = 8;
+    public const float DefaultContactFriction = 0.4f;
+    public const float DefaultRestitution     = 0f;
+    public const float DefaultDensity         = 1f;
+}
+```
+
+## Collision layers and masks
+
+Collision filtering uses two bitmasks per fixture:
+
+- **Layer** — the groups this fixture *belongs to*.
+- **Mask** — the groups this fixture *collides with*.
+
+Two fixtures collide only when `(A.Layer & B.Mask) != 0 && (B.Layer & A.Mask) != 0`. Fixtures with a layer of `0` are ignored by collision queries.
+
+Games typically define their groups in an enum:
+
+```csharp
+[Flags]
+public enum CollisionGroup
+{
+    None      = 0,
+    MobLayer  = 1 << 0,
+    WallLayer = 1 << 1,
+    MobMask   = MobLayer | WallLayer,
+    WallMask  = MobLayer,
+}
+```
+
+## Querying physics
+
+`SharedPhysicsSystem` exposes several methods for spatial queries.
+
+### Ray casts
+
+```csharp
+[Dependency] private readonly SharedPhysicsSystem _physics = default!;
+
+// Cast a ray and collect all hits
+var ray = new CollisionRay(origin, direction, collisionMask: (int) CollisionGroup.WallMask);
+var results = _physics.IntersectRay(mapId, ray, maxLength: 20f, ignoredEnt: shooter);
+
+foreach (var hit in results)
+{
+    Logger.Info($"Hit {hit.HitEntity} at distance {hit.Distance}");
+}
+
+// Simpler: first hit only
+if (_physics.IntersectRayWithPredicate(mapId, ray, 20f,
+        predicate: uid => uid != shooter,
+        out var firstHit))
+{
+    Logger.Info($"First hit: {firstHit.HitEntity}");
+}
+```
+
+### AABB overlap
+
+```csharp
+// Returns true if any fixture overlaps the rectangle
+bool hit = _physics.TryCollideRect(new Box2(min, max), mapId);
+```
+
+## Collision events
+
+Subscribe to `StartCollideEvent` and `EndCollideEvent` to react to contacts. Both are `[ByRefEvent]` structs raised on both entities involved in the collision.
+
+```csharp
+public override void Initialize()
+{
+    SubscribeLocalEvent<MyComponent, StartCollideEvent>(OnCollisionStart);
+    SubscribeLocalEvent<MyComponent, EndCollideEvent>(OnCollisionEnd);
+}
+
+private void OnCollisionStart(EntityUid uid, MyComponent comp, ref StartCollideEvent args)
+{
+    // args.OurEntity    — the entity that has MyComponent
+    // args.OtherEntity  — the other entity in the contact
+    // args.OurFixtureId — ID of our fixture that was hit
+    // args.WorldNormal  — collision normal in world space
+    Logger.Info($"{uid} collided with {args.OtherEntity}");
+}
+
+private void OnCollisionEnd(EntityUid uid, MyComponent comp, ref EndCollideEvent args)
+{
+    Logger.Info($"{uid} stopped touching {args.OtherEntity}");
+}
+```
+
+<Note>
+Collision events are only raised for fixtures where at least one side is `hard: true`. Sensors (fixtures with `hard: false`) generate events without causing physical blocking.
+</Note>
+
+## Setting up physics on an entity
+
+The following is a complete example of a simple dynamic physics entity defined in both YAML and C#.
+
+```yaml
+- type: entity
+  id: PhysicsBox
+  name: physics box
+  components:
+    - type: Physics
+      bodyType: Dynamic
+      fixedRotation: true
+    - type: Fixtures
+      fixtures:
+        fix1:
+          shape:
+            !type:PhysShapeAabb
+            bounds: "-0.4,-0.4,0.4,0.4"
+          density: 200
+          mask:
+            - MobMask
+          layer:
+            - MobLayer
+```
+
+```csharp
+// Applying an impulse at runtime
+[Dependency] private readonly SharedPhysicsSystem _physics = default!;
+
+public void Throw(EntityUid uid, Vector2 impulse)
+{
+    if (!TryComp<PhysicsComponent>(uid, out var body))
+        return;
+
+    _physics.SetBodyType(uid, BodyType.Dynamic, body: body);
+    _physics.ApplyLinearImpulse(uid, impulse, body: body);
+}
+```

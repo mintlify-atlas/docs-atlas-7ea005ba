@@ -1,0 +1,228 @@
+---
+title: "Audio"
+description: "Playing sounds in Robust Toolbox: SoundSpecifier, AudioParams, positional and global audio, and SoundCollectionPrototype."
+---
+
+Audio in Robust Toolbox is managed by `SharedAudioSystem`. Sounds are played by calling one of its `Play*` methods, each targeting a different audience and spatial model. Audio state is represented as entities with an `AudioComponent` so it participates in the normal networking and lifetime systems.
+
+## SoundSpecifier
+
+`SoundSpecifier` is the abstract base class used to reference a sound in data fields and component YAML. There are two concrete types:
+
+### SoundPathSpecifier
+
+References a single audio file by resource path.
+
+```csharp
+[DataField("sound")]
+public SoundSpecifier? FootstepSound = new SoundPathSpecifier("/Audio/Effects/footstep.ogg");
+```
+
+```yaml
+sound:
+  path: /Audio/Effects/footstep.ogg
+  params:
+    volume: -5
+    variation: 0.05
+```
+
+### SoundCollectionSpecifier
+
+References a `SoundCollectionPrototype` by ID. Each time the sound is played, one file is picked at random from the collection.
+
+```csharp
+[DataField("sound")]
+public SoundSpecifier? HitSound = new SoundCollectionSpecifier("MetalHit");
+```
+
+```yaml
+sound:
+  collection: MetalHit
+  params:
+    volume: -3
+    pitch: 1.0
+```
+
+## AudioParams
+
+`AudioParams` is a `struct` that carries all playback settings for a sound. It is passed directly to the `Play*` methods and can also be embedded in the `params:` block of a `SoundSpecifier`.
+
+```csharp
+// Start from defaults and chain modifications (each returns a new copy)
+var params = AudioParams.Default
+    .WithVolume(-6f)
+    .WithPitchScale(1.2f)
+    .WithMaxDistance(10f)
+    .WithRolloffFactor(1f)
+    .WithReferenceDistance(1f)
+    .WithLoop(false)
+    .WithVariation(0.05f);
+```
+
+### Fields
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `Volume` | `float` | `0` | Volume in decibels. Negative values are quieter. |
+| `Pitch` | `float` | `1` | Pitch multiplier. `1` is normal speed. Clamped to ≥ 0. |
+| `MaxDistance` | `float` | `15` | Maximum distance (meters) at which the sound can be heard (positional audio only). |
+| `RolloffFactor` | `float` | `1` | Distance attenuation factor. Set to `0` to disable distance falloff entirely. |
+| `ReferenceDistance` | `float` | `1` | Distance at which volume equals the `Volume` value (equivalent to `AL_REFERENCE_DISTANCE`). |
+| `Loop` | `bool` | `false` | Whether the sound loops indefinitely. |
+| `PlayOffsetSeconds` | `float` | `0` | Start playback this many seconds into the audio file. |
+| `Variation` | `float?` | `null` | Adds random pitch variation drawn from a normal distribution with this standard deviation. |
+
+`AudioParams.Default` is `new AudioParams(volume: 0, pitch: 1, maxDistance: 15, rolloffFactor: 1, refDistance: 1, loop: false, playOffsetSeconds: 0)`.
+
+## Attenuation model
+
+The `Attenuation` enum controls the distance-falloff model used by OpenAL:
+
+```csharp
+public enum Attenuation
+{
+    NoAttenuation,
+    InverseDistance,
+    InverseDistanceClamped,   // most common
+    LinearDistance,
+    LinearDistanceClamped,
+    ExponentDistance,
+    ExponentDistanceClamped,
+}
+```
+
+## Play methods
+
+`SharedAudioSystem` provides several overloads grouped by spatial model and audience.
+
+### Global (non-positional)
+
+Plays audio without a world position — every recipient hears it at full volume regardless of where they are.
+
+```csharp
+[Dependency] private readonly SharedAudioSystem _audio = default!;
+
+// Play to all players in the filter
+_audio.PlayGlobal(sound, Filter.Broadcast(), recordReplay: true);
+
+// Play only to a specific session
+_audio.PlayGlobal(sound, session);
+
+// Play only to a specific entity's controlling player
+_audio.PlayGlobal(sound, playerEntityUid);
+```
+
+### Positional — attached to an entity (`PlayEntity`)
+
+The sound's position follows the entity as it moves.
+
+```csharp
+// Heard by all players in the filter; position tracks entityUid
+_audio.PlayEntity(sound, Filter.Pvs(entityUid), entityUid, recordReplay: true);
+```
+
+### Positional — fixed in world space (`PlayStatic`)
+
+The sound is anchored to a world coordinate and does not move.
+
+```csharp
+var coords = new EntityCoordinates(gridUid, new Vector2(5f, 3f));
+_audio.PlayStatic(sound, Filter.Pvs(coords), coords, recordReplay: true);
+```
+
+### Prediction-safe (`PlayPredicted`)
+
+Plays on the server for all relevant clients and also plays locally on the predicting client, avoiding a round-trip echo.
+
+```csharp
+// source = entity making the sound, user = player entity causing it (excluded from server send)
+_audio.PlayPredicted(sound, source: uid, user: userUid);
+_audio.PlayPredicted(sound, coordinates: coords, user: userUid);
+```
+
+### PVS-scoped (`PlayPvs`)
+
+Convenience wrapper that sends to all clients within PVS range of an entity or coordinate.
+
+```csharp
+_audio.PlayPvs(sound, uid);
+_audio.PlayPvs(sound, coordinates);
+```
+
+## SoundCollectionPrototype
+
+`SoundCollectionPrototype` holds a list of audio files. When played via `SoundCollectionSpecifier`, one file is selected at random at the moment of playback. This is resolved server-side so all clients hear the same chosen file.
+
+```yaml
+- type: soundCollection
+  id: MetalHit
+  files:
+    - /Audio/Effects/hit_metal1.ogg
+    - /Audio/Effects/hit_metal2.ogg
+    - /Audio/Effects/hit_metal3.ogg
+```
+
+```csharp
+[Prototype]
+public sealed partial class SoundCollectionPrototype : IPrototype
+{
+    [IdDataField]
+    public string ID { get; private set; } = default!;
+
+    [DataField("files")]
+    public List<ResPath> PickFiles { get; private set; } = new();
+}
+```
+
+## Positional vs global audio
+
+| | Global | Positional (`PlayEntity` / `PlayStatic`) |
+|---|---|---|
+| Volume falloff | None — always full volume | Attenuated by distance using `MaxDistance` and `RolloffFactor` |
+| Panning | No | Yes, based on listener heading |
+| Typical use | UI sounds, announcements, music | In-world effects, footsteps, machinery |
+
+The default `MaxDistance` is `15` meters (defined as `SharedAudioSystem.DefaultSoundRange`). Listeners further away than `MaxDistance` will not hear the sound at all.
+
+## Example: a component that plays a sound on use
+
+```yaml
+# Prototype
+- type: entity
+  id: Buzzer
+  name: buzzer
+  components:
+    - type: Buzzer
+      sound:
+        collection: BuzzerSounds
+        params:
+          volume: -4
+          variation: 0.1
+          maxDistance: 8
+```
+
+```csharp
+public sealed partial class BuzzerComponent : Component
+{
+    [DataField]
+    public SoundSpecifier? Sound;
+}
+
+public sealed class BuzzerSystem : EntitySystem
+{
+    [Dependency] private readonly SharedAudioSystem _audio = default!;
+
+    public override void Initialize()
+    {
+        SubscribeLocalEvent<BuzzerComponent, UseInHandEvent>(OnUse);
+    }
+
+    private void OnUse(EntityUid uid, BuzzerComponent comp, UseInHandEvent args)
+    {
+        if (comp.Sound == null)
+            return;
+
+        _audio.PlayPvs(comp.Sound, uid, comp.Sound.Params);
+    }
+}
+```

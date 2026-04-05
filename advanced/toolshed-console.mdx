@@ -1,0 +1,241 @@
+---
+title: "Toolshed console"
+description: "Write and run commands in RobustToolbox's Toolshed scripting console, including piping, permission checking, and programmatic invocation."
+---
+
+Toolshed is RobustToolbox's in-game command and scripting console. It is a typed, pipeline-based language in which each command produces a value that is automatically piped as input to the next command in the chain — similar to Unix shell pipelines, but with full C# type safety.
+
+The console is opened in-game with a keybind (typically `` ` ``) and offers tab-completion for all registered commands and their arguments.
+
+## Core concepts
+
+### Command pipelines
+
+Commands are chained with whitespace. The output of each command becomes the **piped input** to the next:
+
+```
+entities => where { HasComp<HealthComponent> $input } => count
+```
+
+This pipeline:
+1. `entities` — returns all `EntityUid` values in the world.
+2. `where { ... }` — filters them using a block expression; `$input` refers to each entity.
+3. `count` — returns the number of entities that passed the filter.
+
+### Blocks and variables
+
+Curly braces `{ ... }` create a block expression — a mini-pipeline that receives the outer pipe value as `$input`. Variables are stored with `=>$name` and retrieved with `$name`.
+
+```
+entities => count =>$total
+$total
+```
+
+## ToolshedCommand base class
+
+All commands inherit from `ToolshedCommand` and are discovered automatically at startup by `ToolshedManager` when they carry the `[ToolshedCommand]` attribute.
+
+```csharp
+using Robust.Shared.Toolshed;
+
+[ToolshedCommand]
+public sealed class MyCommand : ToolshedCommand
+{
+    // ...
+}
+```
+
+The command name is derived from the class name by stripping the `Command` suffix and lowercasing everything. `MyCommand` becomes `my`. You can override the name explicitly:
+
+```csharp
+[ToolshedCommand(Name = "my-cmd")]
+public sealed class MySpecialCommand : ToolshedCommand { }
+```
+
+### `[CommandImplementation]`
+
+At least one method in the class must be marked `[CommandImplementation]`. Toolshed reads its parameter list to determine argument types, autocompletion, and the expected pipe type.
+
+```csharp
+[ToolshedCommand]
+public sealed class TakeCommand : ToolshedCommand
+{
+    [CommandImplementation, TakesPipedTypeAsGeneric]
+    public IEnumerable<T> Take<T>(
+        [PipedArgument] IEnumerable<T> input,
+        int amount)
+        => input.Take(amount);
+}
+```
+
+### Parameter attributes
+
+| Attribute | Description |
+|---|---|
+| `[PipedArgument]` | This parameter receives the value piped from the previous command. |
+| `[CommandArgument]` | Explicit command argument parsed from the console input. Implied when no other attribute is present. |
+| `[CommandInvocationContext]` | Receives the `IInvocationContext`. Implied when the parameter type is `IInvocationContext`. |
+| `[CommandInverted]` | Receives a `bool` indicating whether the user prepended `not` to invert the command. |
+| `[TakesPipedTypeAsGeneric]` | The method is generic and Toolshed infers the generic type argument from the pipe type at call time. |
+
+### Subcommands
+
+A single `ToolshedCommand` class can expose multiple subcommands by passing a name to `[CommandImplementation]`:
+
+```csharp
+[ToolshedCommand]
+public sealed class EntityCommand : ToolshedCommand
+{
+    [CommandImplementation("name")]
+    public string GetName([PipedArgument] EntityUid entity)
+        => EntityManager.GetComponent<MetaDataComponent>(entity).EntityName;
+
+    [CommandImplementation("delete")]
+    public void Delete([PipedArgument] EntityUid entity)
+        => EntityManager.DeleteEntity(entity);
+}
+```
+
+These are invoked as `entity:name` and `entity:delete` in the console.
+
+## Creating a custom command
+
+<Steps>
+  <Step title="Create the command class">
+    Add a new class that inherits `ToolshedCommand` and apply `[ToolshedCommand]`. The class name must end with `Command`.
+
+    ```csharp
+    using System.Collections.Generic;
+    using Robust.Shared.GameObjects;
+    using Robust.Shared.Toolshed;
+
+    [ToolshedCommand]
+    public sealed class HealCommand : ToolshedCommand
+    {
+    }
+    ```
+  </Step>
+
+  <Step title="Add a CommandImplementation method">
+    Write the implementation method. Toolshed uses the method signature to determine what the command accepts and produces.
+
+    ```csharp
+    [ToolshedCommand]
+    public sealed class HealCommand : ToolshedCommand
+    {
+        [CommandImplementation]
+        public IEnumerable<EntityUid> Heal(
+            IInvocationContext ctx,
+            [PipedArgument] IEnumerable<EntityUid> entities,
+            int amount)
+        {
+            foreach (var entity in entities)
+            {
+                if (!EntityManager.TryGetComponent<HealthComponent>(entity, out var health))
+                    continue;
+
+                health.CurrentHealth = Math.Min(health.CurrentHealth + amount, health.MaxHealth);
+                yield return entity;
+            }
+        }
+    }
+    ```
+  </Step>
+
+  <Step title="Use it in the console">
+    The command is now available in the console. Chain it with other commands using pipelines:
+
+    ```
+    entities => where { HasComp<HealthComponent> $input } => heal 50
+    ```
+  </Step>
+</Steps>
+
+## Real command examples from the engine
+
+The engine ships many built-in commands under `Robust.Shared.Toolshed.Commands`:
+
+<Accordion title="Generic commands">
+  These work on any type and form the backbone of pipeline scripting:
+
+  | Command | Signature | Description |
+  |---|---|---|
+  | `take` | `IEnumerable<T> => int -> IEnumerable<T>` | Take the first N items from a sequence. |
+  | `where` | `IEnumerable<T> => Block<T,bool> -> IEnumerable<T>` | Filter a sequence using a block predicate. |
+  | `count` | `IEnumerable<T> -> int` | Count items in a sequence. |
+  | `first` | `IEnumerable<T> -> T` | Take the first item. |
+  | `select` | `IEnumerable<T> => Block<T,U> -> IEnumerable<U>` | Project each item with a block. |
+  | `any` | `IEnumerable<T> => Block<T,bool> -> bool` | True if any item passes the predicate. |
+  | `unique` | `IEnumerable<T> -> IEnumerable<T>` | Remove duplicate items. |
+</Accordion>
+
+<Accordion title="Entity commands">
+  Commands for querying and manipulating entities:
+
+  | Command | Description |
+  |---|---|
+  | `entities` | Returns all entities in the world as `IEnumerable<EntityUid>`. |
+  | `named` | Filters entities by name substring. |
+  | `prototyped` | Filters entities to those created from a specific prototype. |
+  | `with` | Filters entities to those that have a specific component. |
+  | `spawn` | Spawns an entity at a position. |
+  | `delete` | Deletes piped entities. |
+  | `nearby` | Returns entities within a radius of a position. |
+</Accordion>
+
+## IInvocationContext and permissions
+
+`IInvocationContext` is passed to every command method and provides:
+
+- Access to the current shell session and user.
+- Error reporting via `ctx.ReportError(IConError)` and `ctx.HasErrors`.
+- Variable storage for `$variable` references.
+
+Permission checking is delegated to `IPermissionController`. Commands that require elevated access should check the context before executing:
+
+```csharp
+[CommandImplementation]
+public void DeleteAll(IInvocationContext ctx)
+{
+    if (!ctx.CheckPermissions(PermissionFlags.Admin))
+    {
+        ctx.ReportError(new PermissionDeniedError("delete-all requires admin"));
+        return;
+    }
+
+    foreach (var entity in EntityManager.GetEntities().ToArray())
+        EntityManager.DeleteEntity(entity);
+}
+```
+
+## Programmatic invocation
+
+`ToolshedManager.InvokeCommand` lets you run Toolshed commands from C# code:
+
+```csharp
+public sealed class MySystem : EntitySystem
+{
+    [Dependency] private readonly ToolshedManager _toolshed = default!;
+
+    public void RunPipeline(ICommonSession player)
+    {
+        // Runs as the given player session, using their invocation context
+        var success = _toolshed.InvokeCommand(
+            player,
+            "entities => where { HasComp<HealthComponent> $input } => count",
+            input: null,
+            out var result);
+
+        if (success)
+            Logger.Info($"Healthy entity count: {result}");
+    }
+
+    public void RunWithContext(IInvocationContext ctx)
+    {
+        // Lower-level overload for a custom context
+        _toolshed.InvokeCommand(ctx, "take 10", input: myEntityList, out var result);
+    }
+}
+```
+
+`InvokeCommand` returns `false` and populates errors on the context if the command fails to parse or throws during execution.

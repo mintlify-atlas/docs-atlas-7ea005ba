@@ -1,0 +1,188 @@
+---
+title: "Replays"
+description: "Record and play back game sessions with RobustToolbox's replay system: starting recordings, what gets captured, the file format, and replay playback."
+---
+
+RobustToolbox includes a replay recording system that captures the full game state and all network messages for a session. Recordings can be played back later for review, debugging, or spectating.
+
+## Overview
+
+The replay system is split into two sides:
+
+- **Recording** (`IReplayRecordingManager`) — captures game state deltas and queued network messages each tick, writing them to a compressed ZIP archive.
+- **Playback** — reads the archive and replays the state deltas as if the client were receiving them live.
+
+Both client-side and server-side recordings are supported. A server-side recording captures what all players see; a client-side recording captures what a single client received.
+
+## `IReplayRecordingManager`
+
+Access this via dependency injection:
+
+```csharp
+[Dependency] private readonly IReplayRecordingManager _replay = default!;
+```
+
+### Key members
+
+| Member | Description |
+|---|---|
+| `bool IsRecording` | Whether a recording is currently active. |
+| `bool CanStartRecording()` | Returns `true` if a recording can be started (not already recording, replay enabled in config). |
+| `bool TryStartRecording(...)` | Starts a new recording. See below. |
+| `void StopRecording()` | Stops the active recording and finalizes the archive. |
+| `void RecordReplayMessage(object)` | Queues a `[NetSerializable]` object to be saved in the current tick's data. |
+| `void RecordServerMessage(object)` | Convenience — queues a message only for server-side recordings. |
+| `void RecordClientMessage(object)` | Convenience — queues a message only for client-side recordings. |
+| `void Update(GameState?)` | Called every tick to flush buffered data. Must be called even when not recording. |
+| `ReplayRecordingStats GetReplayStats()` | Returns current recording statistics (time, tick count, compressed size). |
+| `event RecordingStarted` | Fires when a recording starts; subscribers can add metadata and initial messages. |
+| `event RecordingStopped` | Fires when a recording stops; subscribers can add final metadata. |
+| `event RecordingFinished` | Fires after the archive has been fully written, providing the output path. |
+
+## Starting a recording
+
+```csharp
+public sealed class ReplaySystem : EntitySystem
+{
+    [Dependency] private readonly IReplayRecordingManager _replay = default!;
+    [Dependency] private readonly IResourceManager _res = default!;
+
+    public void StartNewRecording(string? name = null)
+    {
+        if (!_replay.CanStartRecording())
+        {
+            Logger.Warning("Cannot start replay recording right now.");
+            return;
+        }
+
+        var started = _replay.TryStartRecording(
+            directory: _res.UserData,  // Where the ZIP is written
+            name: name,                // Null = use current date/time
+            overwrite: false,
+            duration: TimeSpan.FromMinutes(30),  // Optional time limit
+            state: null);              // Arbitrary state object, returned in RecordingFinished
+
+        if (started)
+            Logger.Info("Replay recording started.");
+    }
+
+    public void StopRecording()
+    {
+        _replay.StopRecording();
+    }
+}
+```
+
+`TryStartRecording` writes initial metadata and spins up a dedicated background thread to handle ZIP writes without blocking the game loop.
+
+## What gets recorded
+
+Each tick, `Update(GameState?)` serializes:
+
+1. **Game state delta** — the full `GameState` snapshot for that tick (entity states, component data).
+2. **Queued messages** — any objects added via `RecordReplayMessage` since the last tick. These are typically `EntityEventArgs`-derived net messages that would normally be broadcast to clients.
+
+At the start of the recording, initial metadata is also written:
+
+- Engine version, fork ID, and fork version.
+- Type hash, component hash, and string serializer hash (for version checking on playback).
+- The TOML file of all replicated CVars at recording time.
+- Any extra initialization objects provided by `RecordingStarted` subscribers (e.g., resource uploads).
+
+## Recording events
+
+Subscribe to `RecordingStarted` and `RecordingStopped` to inject additional data into the replay:
+
+```csharp
+public override void Initialize()
+{
+    _replay.RecordingStarted += OnRecordingStarted;
+    _replay.RecordingStopped += OnRecordingStopped;
+    _replay.RecordingFinished += OnRecordingFinished;
+}
+
+private void OnRecordingStarted(MappingDataNode metadata, List<object> initMessages)
+{
+    // Add custom fields to replay.yml
+    metadata["mapName"] = new ValueDataNode("StationAlpha");
+
+    // Add a net message that gets replayed when the recording is first loaded
+    initMessages.Add(new MapInitMessage { MapId = _currentMapId });
+}
+
+private void OnRecordingStopped(MappingDataNode metadata)
+{
+    // Add final summary data to replay_final.yml
+    metadata["playerCount"] = new ValueDataNode(_playerCount.ToString());
+}
+
+private void OnRecordingFinished(ReplayRecordingFinished info)
+{
+    Logger.Info($"Replay saved to {info.Path}");
+}
+```
+
+## Recording custom messages
+
+Any `[NetSerializable]` object can be queued for replay:
+
+```csharp
+[Serializable, NetSerializable]
+public sealed class PowerNetStateMessage : EntityEventArgs
+{
+    public int[] NodePower { get; init; } = Array.Empty<int>();
+}
+
+// Inside a system, called each tick:
+_replay.RecordServerMessage(new PowerNetStateMessage { NodePower = _currentPower });
+```
+
+<Note>
+  Objects passed to `RecordReplayMessage` must be marked `[NetSerializable]`. The engine asserts this in debug builds. Passing a non-serializable object will throw in debug mode and produce corrupted replay data in release mode.
+</Note>
+
+## File format
+
+Replays are stored as ZIP archives. The default name is the recording start time in `yyyy-MM-dd_HH-mm-ss.zip` format.
+
+<Note>
+  The ZIP archive contains a `_replay/` folder. All replay data lives inside this subfolder (`ReplayConstants.ReplayZipFolder`). Data files use the `.dat` extension and are compressed individually with Zstandard (zstd) before being stored in the ZIP.
+</Note>
+
+Inside `_replay/`:
+
+| File | Description |
+|---|---|
+| `replay.yml` | Primary metadata: engine version, type hashes, start tick and time, CVar snapshot key. Written at start; overwritten at end with additional fields. |
+| `replay_final.yml` | Final metadata written at the end: end tick, duration, file count, compressed and uncompressed sizes. |
+| `cvars.toml` | All replicated CVars as they were at the start of the recording. |
+| `strings.dat` | The `IRobustMappedStringSerializer` string package, needed to decode binary data. |
+| `init.dat` | Initial extra messages from `RecordingStarted` subscribers (optional). |
+| `data_0.dat`, `data_1.dat`, … | Per-batch game state and message data, serialized with `IRobustSerializer`. |
+
+### Metadata keys (`replay.yml`)
+
+| Key | Constant | Description |
+|---|---|---|
+| `typeHash` | `MetaKeyTypeHash` | Hash of the `IRobustSerializer` type map. |
+| `componentHash` | `MetaKeyComponentHash` | Hash of registered components. |
+| `stringHash` | `MetaKeyStringHash` | Hash of the mapped string package. |
+| `engineVersion` | `MetaKeyEngineVersion` | Engine version string. |
+| `buildForkId` | `MetaKeyForkId` | Build fork identifier. |
+| `buildForkVersion` | `MetaKeyForkVersion` | Build fork version. |
+| `startTick` | `MetaKeyStartTick` | `GameTick` value when recording started. |
+| `startTime` | `MetaKeyStartTime` | Server time when recording started. |
+| `isClientRecording` | `MetaKeyIsClientRecording` | `"True"` for client-side recordings. |
+
+## Replay statistics
+
+While recording you can query live statistics:
+
+```csharp
+var stats = _replay.GetReplayStats();
+Logger.Info($"Recording: {stats.Time:hh\\:mm\\:ss} | " +
+            $"{stats.Ticks} ticks | " +
+            $"{stats.Size / 1024} KB compressed");
+```
+
+The recording automatically stops if the compressed or uncompressed data exceeds the configured size limits (`CVars.ReplayMaxCompressedSize` / `CVars.ReplayMaxUncompressedSize`).

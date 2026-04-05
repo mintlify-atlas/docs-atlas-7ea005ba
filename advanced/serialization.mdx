@@ -1,0 +1,291 @@
+---
+title: "Serialization"
+description: "How RobustToolbox serializes data to YAML and binary: DataField, TypeSerializers, ISerializationHooks, and NetSerializable."
+---
+
+RobustToolbox has two serialization systems that serve different purposes:
+
+- **YAML serialization** — reads and writes components, prototypes, and other data definitions to/from YAML files via `ISerializationManager`.
+- **Binary network serialization** — packs objects into a binary wire format for network transmission via `IRobustSerializer`.
+
+## YAML serialization
+
+The YAML system is driven by `ISerializationManager`. It converts C# objects to and from a `DataNode` tree (a structural representation of a YAML document) rather than raw text. This lets the engine validate, copy, and compose data in a type-safe way.
+
+### Marking a type as serializable
+
+Add `[DataDefinition]` to any class or struct you want the serialization manager to handle:
+
+```csharp
+using Robust.Shared.Serialization.Manager.Attributes;
+
+[DataDefinition]
+public sealed partial class WeaponComponent : Component
+{
+    [DataField]
+    public int Damage = 10;
+
+    [DataField("fireRate")]
+    public float FireRate = 1.0f;
+
+    [DataField(required: true)]
+    public string SoundPath = string.Empty;
+}
+```
+
+The `[DataDefinition]` attribute tells the serialization manager that this type can be populated from a YAML mapping node.
+
+### `[DataField]` attribute
+
+`[DataField]` marks a field or property as serializable. By default the YAML key matches the C# field name with the first letter lowercased. You can override it with an explicit tag.
+
+| Parameter | Description |
+|---|---|
+| `tag` | YAML key name. Defaults to the C# field name (first letter lowercased). |
+| `required` | If `true`, deserialization fails when the key is absent. |
+| `readOnly` | Field is only ever read from YAML, never written back. |
+| `serverOnly` | Clients skip this field entirely — useful for server-only data in shared prototypes. |
+| `priority` | Deserialization order when fields depend on each other. Higher values run first. |
+| `customTypeSerializer` | Override the default serializer for this field with a specific `ITypeSerializer<TType, TNode>`. |
+
+<Tabs>
+  <Tab title="C# definition">
+    ```csharp
+    [DataDefinition]
+    public sealed partial class TurretComponent : Component
+    {
+        // Key in YAML will be "damage"
+        [DataField]
+        public int Damage = 50;
+
+        // Key in YAML will be "shoot-sound"
+        [DataField("shoot-sound")]
+        public string ShootSound = "/Audio/Weapons/gun.ogg";
+
+        // Must be present in YAML or deserialization throws
+        [DataField(required: true)]
+        public EntProtoId ProjectilePrototype = default;
+
+        // Never saved back to YAML (setup-only data)
+        [DataField(readOnly: true)]
+        public Color DebugColor = Color.Red;
+    }
+    ```
+  </Tab>
+  <Tab title="YAML representation">
+    ```yaml
+    - type: TurretComponent
+      damage: 50
+      shoot-sound: /Audio/Weapons/gun.ogg
+      projectilePrototype: Bullet
+    ```
+  </Tab>
+</Tabs>
+
+### Custom TypeSerializers
+
+When the default reflection-based serialization isn't sufficient, you implement a custom `ITypeSerializer<TType, TNode>`. The serializer handles reading (deserializing), writing (serializing), and validating a specific type.
+
+```csharp
+using Robust.Shared.IoC;
+using Robust.Shared.Serialization;
+using Robust.Shared.Serialization.Manager;
+using Robust.Shared.Serialization.Manager.Attributes;
+using Robust.Shared.Serialization.Markdown;
+using Robust.Shared.Serialization.Markdown.Validation;
+using Robust.Shared.Serialization.Markdown.Value;
+using Robust.Shared.Serialization.TypeSerializers.Interfaces;
+
+// Register as the default serializer for MyColor
+[TypeSerializer]
+public sealed class MyColorSerializer : ITypeSerializer<MyColor, ValueDataNode>
+{
+    public MyColor Read(
+        ISerializationManager serializationManager,
+        ValueDataNode node,
+        IDependencyCollection dependencies,
+        SerializationHookContext hookCtx,
+        ISerializationContext? context = null,
+        ISerializationManager.InstantiationDelegate<MyColor>? instanceProvider = null)
+    {
+        // Parse "#RRGGBB" hex string
+        return MyColor.FromHex(node.Value);
+    }
+
+    public ValidationNode Validate(
+        ISerializationManager serializationManager,
+        ValueDataNode node,
+        IDependencyCollection dependencies,
+        ISerializationContext? context = null)
+    {
+        return MyColor.TryFromHex(node.Value, out _)
+            ? new ValidatedValueNode(node)
+            : new ErrorNode(node, $"Invalid color hex: {node.Value}");
+    }
+
+    public DataNode Write(
+        ISerializationManager serializationManager,
+        MyColor value,
+        IDependencyCollection dependencies,
+        bool alwaysWrite = false,
+        ISerializationContext? context = null)
+    {
+        return new ValueDataNode(value.ToHex());
+    }
+}
+```
+
+The `[TypeSerializer]` attribute registers the serializer globally so that any `[DataField]` of type `MyColor` uses it automatically. Alternatively, you can point a specific field at your serializer via `customTypeSerializer`:
+
+```csharp
+[DataField(customTypeSerializer: typeof(MyColorSerializer))]
+public MyColor TintColor = MyColor.White;
+```
+
+<Accordion title="Built-in TypeSerializer implementations">
+  The engine ships many serializers out of the box under `Robust.Shared.Serialization.TypeSerializers.Implementations`:
+
+  | Serializer | Type |
+  |---|---|
+  | `ColorSerializer` | `Color` — parses named colors and `#RRGGBB` hex |
+  | `Vector2Serializer` | `Vector2` — comma-separated X,Y pair |
+  | `AngleSerializer` | `Angle` — degrees as a value node |
+  | `EnumSerializer` | Any `enum` — by name |
+  | `ResPathSerializer` | `ResPath` — resource path strings |
+  | `EntProtoIdSerializer` | `EntProtoId` — validates the prototype exists |
+  | `TimespanSerializer` | `TimeSpan` — seconds as a float |
+  | `TypeSerializer` | `Type` — fully-qualified type name |
+  | `RegexSerializer` | `Regex` — compiled regex pattern |
+  | `StringSerializer` | `string` — raw YAML string value |
+
+  Generic serializers under `Implementations/Generic` cover `List<T>`, `Dictionary<TKey, TValue>`, `HashSet<T>`, and more.
+</Accordion>
+
+### ISerializationHooks
+
+Implement `ISerializationHooks` on any `[DataDefinition]` type to run initialization logic after all fields have been deserialized. This is the right place to compute derived values or validate combinations of fields.
+
+```csharp
+using Robust.Shared.Serialization;
+using Robust.Shared.Serialization.Manager.Attributes;
+
+[DataDefinition]
+public sealed partial class DamageScalingComponent : Component, ISerializationHooks
+{
+    [DataField]
+    public float BaseDamage = 10f;
+
+    [DataField]
+    public float Multiplier = 1.5f;
+
+    // Computed from BaseDamage and Multiplier after deserialization
+    public float FinalDamage { get; private set; }
+
+    void ISerializationHooks.AfterDeserialization()
+    {
+        FinalDamage = BaseDamage * Multiplier;
+    }
+}
+```
+
+`AfterDeserialization()` is called once all `[DataField]` fields have been populated. It does **not** run during copy operations unless you pass `skipHook: false`.
+
+<Note>
+  `ISerializationHooks` requires `[RequiresExplicitImplementation]` — you must implement the interface explicitly (`void ISerializationHooks.AfterDeserialization()`), not just add the method.
+</Note>
+
+## Binary network serialization
+
+`IRobustSerializer` handles binary serialization for network messages. It uses a compact binary format based on a pre-negotiated type map, making it much smaller than YAML.
+
+### `[NetSerializable]` attribute
+
+Mark any type that will be sent over the network with `[NetSerializable]`:
+
+```csharp
+using Robust.Shared.Serialization;
+
+[Serializable, NetSerializable]
+public sealed class SpawnRequestMessage : EntityEventArgs
+{
+    public string PrototypeId { get; set; } = string.Empty;
+    public NetCoordinates Coordinates { get; set; }
+}
+```
+
+`[NetSerializable]` tells the engine to include the type in the shared type map that both client and server agree on during the handshake. The type map hash is verified on connection so mismatches are caught early.
+
+### Serializing and deserializing
+
+`IRobustSerializer` exposes `Serialize`/`Deserialize` for polymorphic use and `SerializeDirect`/`DeserializeDirect` when the exact type is known (slightly more efficient because no type header is written):
+
+```csharp
+// Polymorphic — writes a type ID header
+using var stream = new MemoryStream();
+_robustSerializer.Serialize(stream, myMessage);
+stream.Position = 0;
+var msg = _robustSerializer.Deserialize(stream);
+
+// Direct — no type header, must use matching DeserializeDirect call
+using var directStream = new MemoryStream();
+_robustSerializer.SerializeDirect(directStream, myMessage);
+directStream.Position = 0;
+_robustSerializer.DeserializeDirect(directStream, out SpawnRequestMessage restored);
+```
+
+## Complete example
+
+The following shows a component with YAML data fields and binary network serialization working together:
+
+```csharp
+using Robust.Shared.GameObjects;
+using Robust.Shared.Maths;
+using Robust.Shared.Serialization;
+using Robust.Shared.Serialization.Manager.Attributes;
+
+// --- Component definition: YAML-serializable ---
+
+[DataDefinition]
+public sealed partial class HealthComponent : Component, ISerializationHooks
+{
+    /// <summary>Maximum health points, read from YAML.</summary>
+    [DataField("maxHealth", required: true)]
+    public int MaxHealth;
+
+    /// <summary>Color shown in HUD — parsed via built-in ColorSerializer.</summary>
+    [DataField("healthColor")]
+    public Color HealthColor = Color.Green;
+
+    /// <summary>Server-only regeneration rate. Clients skip this field.</summary>
+    [DataField("regenRate", serverOnly: true)]
+    public float RegenRate = 0f;
+
+    /// <summary>Current health — not in YAML, set from MaxHealth after load.</summary>
+    public int CurrentHealth { get; private set; }
+
+    void ISerializationHooks.AfterDeserialization()
+    {
+        CurrentHealth = MaxHealth;
+    }
+}
+
+// --- Network message: binary-serializable ---
+
+[Serializable, NetSerializable]
+public sealed class HealthChangedEvent : EntityEventArgs
+{
+    public int NewHealth { get; init; }
+    public int MaxHealth { get; init; }
+}
+```
+
+```yaml
+# Prototype using the component above
+- type: entity
+  id: PlayerMob
+  components:
+    - type: Health
+      maxHealth: 100
+      healthColor: "#FF4444"
+      regenRate: 0.5   # server-only; ignored by client
+```

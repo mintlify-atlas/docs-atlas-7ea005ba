@@ -1,0 +1,119 @@
+---
+title: "Sandboxing"
+description: "How RobustToolbox restricts content assemblies from accessing engine-internal and system APIs, and what that means for content developers."
+---
+
+RobustToolbox runs content (game logic written by server operators) in a **sandboxed** environment. The sandbox limits which .NET APIs and engine internals content code can call, preventing it from interfering with the engine runtime, accessing the file system arbitrarily, or implementing engine interfaces that the engine reserves for itself.
+
+<Warning>
+  The sandbox is a security boundary. Bypassing it — whether intentionally or accidentally — can allow content to break engine invariants, crash the server, or access data it should not. Never expose unsandboxed APIs to content without a deliberate design review.
+</Warning>
+
+## How sandboxing works
+
+Content assemblies are loaded by `IModLoader`. When content calls `ISandboxHelper.CreateInstance(type)`, the helper checks whether the requested type lives in a content assembly:
+
+```csharp
+public object CreateInstance(Type type)
+{
+    if (!_modLoader.IsContentTypeAccessAllowed(type))
+        throw new SandboxArgumentException("Creating non-content types is not allowed.");
+
+    return Activator.CreateInstance(type)!;
+}
+```
+
+This prevents content from instantiating arbitrary engine or .NET framework types via reflection.
+
+Beyond `CreateInstance`, the Roslyn-based sandbox analyzer (run at build time against content assemblies) enforces an allowlist of permitted APIs. Any call to a blocked API produces a build error before the code ever runs.
+
+## `[NotContentImplementable]`
+
+Several engine interfaces are tagged `[NotContentImplementable]`:
+
+```csharp
+[AttributeUsage(AttributeTargets.Interface)]
+public sealed class NotContentImplementableAttribute : Attribute;
+```
+
+This attribute signals that **content must not implement this interface**. The engine reserves the right to add members to these interfaces in any minor release, which would break any content implementation without a major-version bump.
+
+Examples of `[NotContentImplementable]` interfaces include:
+
+- `ISerializationManager` — YAML serialization manager.
+- `IRobustSerializer` — binary network serializer.
+- `ILocalizationManager` — localization system.
+- `IReplayRecordingManager` — replay recording.
+- `ISandboxHelper` — sandbox utilities.
+
+<Note>
+  `[NotContentImplementable]` is currently advisory — no automated tooling enforces it at runtime. However, violating it will break your content on the next engine release that adds a member to the interface.
+</Note>
+
+## Engine vs. content assemblies
+
+| Assembly type | Sandboxed? | Can implement `[NotContentImplementable]`? |
+|---|---|---|
+| Engine (`Robust.*`) | No | Yes |
+| Content (`Content.*`, game assemblies) | Yes | No |
+
+Content assemblies are identified by `IModLoader`. The distinction applies both at runtime (for `ISandboxHelper`) and at compile time (for the Roslyn sandbox analyzer).
+
+## What is blocked in sandboxed code
+
+The sandbox blocks or restricts access to, among other things:
+
+- **File system** — `System.IO.File`, `Directory`, arbitrary stream opening.
+- **Reflection emit** — `System.Reflection.Emit` (no dynamic code generation).
+- **Process spawning** — `System.Diagnostics.Process`.
+- **Native interop** — P/Invoke and unsafe pointer arithmetic.
+- **Thread manipulation** — `Thread.Abort`, manipulating other threads' state.
+- **Environment access** — `Environment.Exit`, environment variables.
+- **Engine-reserved interfaces** — implementing any `[NotContentImplementable]` interface.
+
+## What is allowed in sandboxed code
+
+Content can freely use:
+
+- Standard C# language features (generics, async/await, LINQ, etc.).
+- Collections and data structures (`List<T>`, `Dictionary<K,V>`, etc.).
+- Math and string operations.
+- All public engine APIs not marked `[NotContentImplementable]` or otherwise restricted.
+- `IoCManager` for dependency injection.
+- Entity systems, components, and prototypes.
+- `ISandboxHelper.CreateInstance` for content-defined types.
+
+## `ISandboxHelper`
+
+`ISandboxHelper` provides a safe alternative to `Activator.CreateInstance` for content code that needs to dynamically instantiate types:
+
+```csharp
+public sealed class MySystem : EntitySystem
+{
+    [Dependency] private readonly ISandboxHelper _sandbox = default!;
+
+    public void SpawnDynamic(Type componentType)
+    {
+        // Safe — throws SandboxArgumentException if componentType
+        // is not defined in a content assembly.
+        var instance = _sandbox.CreateInstance(componentType);
+    }
+}
+```
+
+Use `ISandboxHelper` instead of `Activator.CreateInstance` anywhere you accept a `Type` from external (potentially untrusted) input.
+
+## Testing sandboxing
+
+<Note>
+  To verify that your code compiles and runs under sandbox restrictions, build the content project with the Robust sandbox Roslyn analyzer enabled. Sandbox violations produce compile-time errors, so you will catch them before deploying.
+</Note>
+
+You can trigger a sandbox violation intentionally to confirm the analyzer is active:
+
+```csharp
+// This should produce a sandbox build error
+var files = System.IO.Directory.GetFiles("/");
+```
+
+If the build succeeds without error, check that the sandbox analyzer package is referenced in your content project.

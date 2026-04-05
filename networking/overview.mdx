@@ -1,0 +1,202 @@
+---
+title: "Networking overview"
+description: "How Robust Toolbox connects clients and servers: the authoritative server model, net channels, session management, and the two networking mechanisms."
+---
+
+Robust Toolbox uses a **client-server architecture** where the server is authoritative. The server owns the canonical game state and pushes updates to clients every tick. Clients never push entity state directly to the server; instead they send input commands and network events, and the server decides what happens.
+
+<Info>
+The transport layer is [Lidgren.Network](https://github.com/lidgren/lidgren-network-gen3), a UDP-based library that provides reliable and unreliable delivery modes, sequence channels, and MTU-aware fragmentation. You do not interact with Lidgren directly—all networking goes through the `INetManager` abstraction.
+</Info>
+
+## INetManager
+
+`INetManager` is the single entry point for all low-level network operations. Both the client and server implementations derive from it.
+
+```csharp
+public interface INetManager
+{
+    bool IsServer { get; }
+    bool IsClient { get; }
+    bool IsRunning { get; }
+    bool IsConnected { get; }
+
+    IEnumerable<INetChannel> Channels { get; }
+    int ChannelCount { get; }
+
+    // Send to every connected client (server-side)
+    void ServerSendToAll(NetMessage message);
+    void ServerSendMessage(NetMessage message, INetChannel recipient);
+    void ServerSendToMany(NetMessage message, List<INetChannel> recipients);
+
+    // Send to the server (client-side)
+    void ClientSendMessage(NetMessage message);
+
+    // Register a message type and optional receive callback
+    void RegisterNetMessage<T>(
+        ProcessMessage<T>? rxCallback = null,
+        NetMessageAccept accept = NetMessageAccept.Both)
+        where T : NetMessage, new();
+
+    event Func<NetConnectingArgs, Task> Connecting;
+    event EventHandler<NetChannelArgs> Connected;
+    event EventHandler<NetDisconnectedArgs> Disconnect;
+}
+```
+
+### IClientNetManager
+
+The client-side specialization adds connection management and the server channel reference.
+
+```csharp
+public interface IClientNetManager : INetManager
+{
+    // The single channel that represents the server connection
+    INetChannel? ServerChannel { get; }
+
+    ClientConnectionState ClientConnectState { get; }
+    event Action<ClientConnectionState> ClientConnectStateChanged;
+    event EventHandler<NetConnectFailArgs> ConnectFailed;
+
+    void ClientConnect(string host, int port, string userNameRequest);
+    void ClientDisconnect(string reason);
+}
+```
+
+### IServerNetManager
+
+The server-side specialization adds authentication controls and per-channel disconnect.
+
+```csharp
+public interface IServerNetManager : INetManager
+{
+    byte[]? CryptoPublicKey { get; }
+    AuthMode Auth { get; }
+
+    // Optional callback to assign a NetUserId for a connecting username
+    Func<string, Task<NetUserId?>>? AssignUserIdCallback { get; set; }
+
+    // Optional callback to approve or deny an incoming connection
+    NetApprovalDelegate? HandleApprovalCallback { get; set; }
+
+    void DisconnectChannel(INetChannel channel, string reason);
+}
+```
+
+## INetChannel
+
+`INetChannel` represents one active connection between this peer and a remote peer. On the server you have one channel per connected client. On the client you have a single channel that points to the server.
+
+```csharp
+public interface INetChannel
+{
+    INetManager NetPeer { get; }
+    long ConnectionId { get; }
+    IPEndPoint RemoteEndPoint { get; }
+
+    NetUserId UserId { get; }
+    string UserName { get; }
+    LoginType AuthType { get; }
+
+    short Ping { get; }
+    bool IsConnected { get; }
+
+    // Send a message directly on this channel
+    void SendMessage(NetMessage message);
+    void Disconnect(string reason);
+}
+```
+
+Channels are created by the engine on connection and destroyed on disconnect. You should not hold long-lived references to them across reconnects.
+
+## Session management and NetUserId
+
+Every player is identified by a `NetUserId`, which wraps a `Guid`. When authentication is enabled this ID is globally unique and stable across reconnects; it does not change when a player changes their username.
+
+```csharp
+// NetUserId is a simple Guid wrapper
+public struct NetUserId : IEquatable<NetUserId>
+{
+    public readonly Guid UserId;
+}
+```
+
+At a higher level, `ICommonSession` aggregates the network channel with player state:
+
+```csharp
+public interface ICommonSession
+{
+    NetUserId UserId { get; }
+    string Name { get; }
+    SessionStatus Status { get; }
+    INetChannel Channel { get; set; }
+
+    // The entity this player is controlling, if any
+    EntityUid? AttachedEntity { get; }
+
+    // PVS view subscriptions for this session
+    HashSet<EntityUid> ViewSubscriptions { get; }
+}
+```
+
+Use `ISharedPlayerManager` to look up sessions by user ID or by attached entity.
+
+## Authentication handshake
+
+When a client connects, the engine runs a handshake before any game traffic flows:
+
+<Steps>
+  <Step title="Login start">
+    The client sends `MsgLoginStart` with the requested username and whether it wants to authenticate.
+  </Step>
+  <Step title="Encryption request (optional)">
+    If the server allows or requires authentication, it responds with `MsgEncryptionRequest` containing a random verify token and the server's public key.
+  </Step>
+  <Step title="Encryption response">
+    The client generates a 32-byte shared secret, posts a session join request to the auth server, then sends the encrypted secret and verify token back in `MsgEncryptionResponse`. All subsequent packets are encrypted with XChaCha20-Poly1305.
+  </Step>
+  <Step title="Login success">
+    The server verifies the session with the auth server and responds with `MsgLoginSuccess` containing the assigned username and `NetUserId`.
+  </Step>
+</Steps>
+
+<Note>
+Guest connections (no authentication) skip steps 2 and 3. The server jumps straight to `MsgLoginSuccess`.
+</Note>
+
+## Two networking mechanisms
+
+Robust Toolbox provides two complementary ways to send data between client and server.
+
+| Mechanism | Use when |
+|---|---|
+| **Game state sync** | Replicating component data automatically every tick |
+| **NetMessages** | One-off or performance-critical raw packets |
+
+<CardGroup cols={2}>
+  <Card title="Game state synchronization" icon="rotate" href="/networking/game-states">
+    Mark a component `[NetworkedComponent]` and the engine synchronizes its state automatically via the PVS system every tick.
+  </Card>
+  <Card title="Net messages" icon="envelope" href="/networking/net-messages">
+    Define a `NetMessage` subclass for low-level, one-off packets. Useful for actions, commands, and situations where ECS overhead is not appropriate.
+  </Card>
+</CardGroup>
+
+## Client-side prediction
+
+When `NetPredict` is enabled the client runs game logic ahead of confirmed server state to mask latency. The key API is `RaisePredictiveEvent`:
+
+```csharp
+// In an EntitySystem — client-side
+RaisePredictiveEvent(new MyActionEvent { ... });
+```
+
+This call does two things simultaneously:
+1. Sends the event to the server over the network.
+2. Raises the event locally on the client for every re-prediction of the current tick.
+
+The client game state manager (`IClientGameStateManager`) buffers incoming `GameState` packets and applies them to correct any mispredictions. When a state arrives, `ResetPredictedEntities()` rolls back entities that diverged from the server.
+
+<Tip>
+Not all systems need to handle prediction. Set `UpdatesOutsidePrediction = false` (the default) on an `EntitySystem` to opt out of running during predicted ticks entirely.
+</Tip>

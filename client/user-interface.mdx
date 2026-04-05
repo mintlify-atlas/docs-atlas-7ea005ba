@@ -1,0 +1,411 @@
+---
+title: "User interface"
+description: "Building UI screens, controls, layouts, and stylesheets in Robust Toolbox using the Control hierarchy."
+---
+
+## The Control hierarchy
+
+Every element in the Robust UI system is a `Control`
+(`Robust.Client.UserInterface.Control`). Controls form a tree: each control
+has a single `Parent` and any number of ordered `Children`. The root of the
+tree is a `WindowRoot` managed by `IUserInterfaceManager`.
+
+Key `Control` properties:
+
+| Property | Description |
+|---|---|
+| `Name` | Optional string identifier; must be unique among siblings |
+| `Parent` | Read-only reference to the parent control |
+| `Visible` | Whether the control and its subtree are rendered |
+| `AlwaysRender` | Render even when global UI rendering is disabled (for viewports) |
+| `HorizontalAlignment` / `VerticalAlignment` | How the control fills its allocated space |
+| `MinSize` | Minimum layout size |
+| `Stylesheet` | Per-control stylesheet override |
+
+Controls are laid out by their parent container. Leaf controls (buttons,
+labels, etc.) measure themselves and paint to a `DrawingHandleScreen`.
+Container controls measure and arrange their children.
+
+---
+
+## Built-in controls
+
+The `Robust.Client.UserInterface.Controls` namespace contains a large set of
+ready-made controls. The most commonly used are:
+
+<AccordionGroup>
+  <Accordion title="Label">
+    Displays a single line of plain text.
+
+    ```csharp
+    var label = new Label
+    {
+        Text = "Hello, world!",
+        StyleClasses = { StyleNano.StyleClassLabelHeading }
+    };
+    ```
+  </Accordion>
+
+  <Accordion title="RichTextLabel">
+    Displays text with inline markup tags for colors, bold, italics, and
+    custom tags. Wraps across multiple lines.
+
+    ```csharp
+    var rich = new RichTextLabel();
+    rich.SetMessage(FormattedMessage.FromMarkup("[color=red]Warning[/color]: low HP"));
+    ```
+  </Accordion>
+
+  <Accordion title="Button">
+    A clickable button. Inherits from `BaseButton` which provides `OnPressed`,
+    `OnKeyDown`, `OnKeyUp`, and toggle-mode support.
+
+    ```csharp
+    var btn = new Button { Text = "Click me" };
+    btn.OnPressed += _ => Logger.Info("Button pressed!");
+    ```
+  </Accordion>
+
+  <Accordion title="LineEdit">
+    Single-line text input field. Fires `OnTextChanged` and `OnTextEntered`.
+
+    ```csharp
+    var edit = new LineEdit { PlaceHolder = "Search..." };
+    edit.OnTextEntered += args => Search(args.Text);
+    ```
+  </Accordion>
+
+  <Accordion title="BoxContainer (HBoxContainer / VBoxContainer)">
+    Arranges children in a horizontal or vertical row. Set `Separation` to
+    control the gap between children.
+
+    ```csharp
+    // HBoxContainer lays out children left-to-right
+    var hbox = new BoxContainer
+    {
+        Orientation = BoxContainer.LayoutOrientation.Horizontal,
+        Children =
+        {
+            new Label { Text = "Left" },
+            new Label { Text = "Right" }
+        }
+    };
+    ```
+  </Accordion>
+
+  <Accordion title="PanelContainer">
+    Draws a styled background (`StyleBox`) behind its single child. Commonly
+    used for bordered panels.
+
+    ```csharp
+    var panel = new PanelContainer();
+    panel.AddChild(content);
+    ```
+  </Accordion>
+
+  <Accordion title="ScrollContainer">
+    Wraps a single child and adds scrollbars when the child overflows.
+
+    ```csharp
+    var scroll = new ScrollContainer
+    {
+        HScrollEnabled = false,
+        Children = { tallList }
+    };
+    ```
+  </Accordion>
+
+  <Accordion title="ItemList">
+    A scrollable list of selectable items. Supports single and multiple
+    selection modes.
+
+    ```csharp
+    var list = new ItemList { SelectMode = ItemList.ItemListSelectMode.Single };
+    list.AddItem("Option A");
+    list.AddItem("Option B");
+    list.OnItemSelected += args => HandleSelection(args.ItemIndex);
+    ```
+  </Accordion>
+
+  <Accordion title="TabContainer">
+    Shows one child at a time, with tab buttons at the top. Each direct child
+    is a tab; use `SetTabTitle(index, title)` to label them.
+
+    ```csharp
+    var tabs = new TabContainer();
+    tabs.AddChild(new Label { Text = "Tab 1 content" });
+    tabs.AddChild(new Label { Text = "Tab 2 content" });
+    tabs.SetTabTitle(0, "General");
+    tabs.SetTabTitle(1, "Advanced");
+    ```
+  </Accordion>
+
+  <Accordion title="ProgressBar">
+    Horizontal progress bar. Set `Value` between `MinValue` and `MaxValue`.
+
+    ```csharp
+    var bar = new ProgressBar { MinValue = 0, MaxValue = 100, Value = 42 };
+    ```
+  </Accordion>
+
+  <Accordion title="TextureRect">
+    Displays a texture. `Stretch` mode controls scaling behavior.
+
+    ```csharp
+    var icon = new TextureRect
+    {
+        Texture = myTexture,
+        Stretch = TextureRect.StretchMode.KeepAspectCentered
+    };
+    ```
+  </Accordion>
+</AccordionGroup>
+
+Other notable controls include `CheckBox`, `OptionButton`, `Slider`,
+`SpinBox`, `SplitContainer`, `GridContainer`, `TreeContainer`, `Popup`,
+`MenuBar`, and `SpriteView` (renders an in-world entity preview).
+
+---
+
+## Creating a UI screen
+
+<Steps>
+  <Step title="Create a UIScreen subclass">
+    `UIScreen` (`Robust.Client.UserInterface.UIScreen`) extends `LayoutContainer`
+    to fill the whole viewport. Override `OnLoaded` and `OnUnloaded` to
+    initialize and tear down your content.
+
+    ```csharp
+    public sealed class HudScreen : UIScreen
+    {
+        private Label _statusLabel = default!;
+
+        protected override void OnLoaded()
+        {
+            _statusLabel = new Label { Text = "Ready" };
+
+            var root = new BoxContainer
+            {
+                Orientation = BoxContainer.LayoutOrientation.Vertical,
+                Children = { _statusLabel }
+            };
+
+            AddChild(root);
+        }
+
+        public void UpdateStatus(string text) => _statusLabel.Text = text;
+
+        protected override void OnUnloaded()
+        {
+            // Clean up event subscriptions here if needed
+        }
+    }
+    ```
+  </Step>
+
+  <Step title="Show the screen via StateRoot">
+    `IUserInterfaceManager.StateRoot` is the container for full-screen UI
+    states. Add your screen as a child to make it visible.
+
+    ```csharp
+    [Dependency] private readonly IUserInterfaceManager _uiManager = default!;
+
+    private HudScreen _hud = default!;
+
+    public void ShowHud()
+    {
+        _hud = new HudScreen();
+        _uiManager.StateRoot.AddChild(_hud);
+    }
+
+    public void HideHud()
+    {
+        _uiManager.StateRoot.RemoveChild(_hud);
+    }
+    ```
+  </Step>
+
+  <Step title="Use UIWidget for modular HUD sections">
+    Add `UIWidget` subclasses to your `UIScreen` to group related HUD
+    elements. The screen tracks widgets by type, so you can show/hide
+    individual sections independently.
+
+    ```csharp
+    public sealed class AmmoWidget : UIWidget { /* ... */ }
+    public sealed class HealthWidget : UIWidget { /* ... */ }
+
+    // In your screen's OnLoaded:
+    AddWidget(new AmmoWidget());
+    AddWidget(new HealthWidget());
+
+    // Show or hide at runtime:
+    _hud.ShowWidget<AmmoWidget>(show: false);
+    ```
+  </Step>
+</Steps>
+
+---
+
+## Building UI from C# code
+
+The example below builds a simple inventory panel programmatically:
+
+```csharp
+using Robust.Client.UserInterface;
+using Robust.Client.UserInterface.Controls;
+using Robust.Shared.Maths;
+
+public sealed class InventoryPanel : PanelContainer
+{
+    private readonly VBoxContainer _itemList;
+
+    public InventoryPanel()
+    {
+        MinSize = new Vector2(200, 300);
+
+        var titleBar = new HBoxContainer();
+        titleBar.AddChild(new Label
+        {
+            Text = "Inventory",
+            HorizontalExpand = true
+        });
+
+        var closeBtn = new Button { Text = "X" };
+        closeBtn.OnPressed += _ => Visible = false;
+        titleBar.AddChild(closeBtn);
+
+        _itemList = new VBoxContainer();
+
+        var scroll = new ScrollContainer
+        {
+            VerticalExpand = true,
+            Children = { _itemList }
+        };
+
+        var layout = new VBoxContainer
+        {
+            Children = { titleBar, scroll }
+        };
+
+        AddChild(layout);
+    }
+
+    public void AddItem(string name)
+    {
+        _itemList.AddChild(new Label { Text = name });
+    }
+}
+```
+
+---
+
+## Showing popups
+
+`IUserInterfaceManager` provides helpers for transient UI:
+
+```csharp
+// Simple text popup (wraps Popup control on PopupRoot)
+_uiManager.Popup("Something went wrong!", "Error");
+
+// Manual popup: add any control to PopupRoot
+var popup = new MyCustomPopup();
+_uiManager.PopupRoot.AddChild(popup);
+
+// Modal popup (blocks input to controls behind it)
+_uiManager.PushModal(popup);
+```
+
+---
+
+## Stylesheets
+
+Robust's stylesheet system is CSS-inspired. A `Stylesheet` is a list of
+`StyleRule` objects, each pairing a `Selector` with a list of
+`StyleProperty` key-value pairs.
+
+### Selectors
+
+| Selector type | Matches |
+|---|---|
+| `SelectorElement.Type<T>()` | All controls of type `T` |
+| `SelectorElement.Class("name")` | Controls with the given style class |
+| `SelectorElement.Id("name")` | The control with the given `StyleIdentifier` |
+| `SelectorChild` | A control of type B that is a direct child of type A |
+| Pseudo-classes | States like `:hover`, `:pressed`, `:disabled` |
+
+### Defining rules
+
+Use `StylesheetHelpers` to build rules with a fluent API:
+
+```csharp
+using static Robust.Client.UserInterface.StylesheetHelpers;
+
+var stylesheet = new Stylesheet(new StyleRule[]
+{
+    // All Button controls get a blue background
+    Element<Button>()
+        .Prop(ContainerButton.StylePropertyStyleBox, blueStyleBox),
+
+    // Buttons with the "danger" style class get a red background
+    Element<Button>()
+        .Class("danger")
+        .Prop(ContainerButton.StylePropertyStyleBox, redStyleBox),
+
+    // Labels inside PanelContainers get larger font
+    Child()
+        .Parent(Element<PanelContainer>())
+        .Child(Element<Label>())
+        .Prop(Label.StylePropertyFont, largeFont),
+});
+
+// Apply globally
+_uiManager.Stylesheet = stylesheet;
+
+// Or assign to a single control subtree
+myPanel.Stylesheet = stylesheet;
+```
+
+### Applying style classes
+
+```csharp
+var btn = new Button { Text = "Delete" };
+btn.AddStyleClass("danger"); // matches the ".danger" rule above
+```
+
+Specificity follows the same rules as CSS: ID > class/pseudo-class > type.
+More specific rules win; declaration order breaks ties.
+
+---
+
+## XAML support
+
+Robust Toolbox includes limited XAML support for declarative UI layout. XAML
+files are compiled at build time into partial C# classes and paired with a
+code-behind file for event wiring.
+
+```xaml
+<!-- MyPanel.xaml -->
+<PanelContainer xmlns="https://spacestation14.io">
+  <BoxContainer Orientation="Vertical">
+    <Label Name="TitleLabel" Text="Hello" />
+    <Button Name="CloseButton" Text="Close" />
+  </BoxContainer>
+</PanelContainer>
+```
+
+```csharp
+// MyPanel.xaml.cs
+public sealed partial class MyPanel : PanelContainer
+{
+    public MyPanel()
+    {
+        RobustXamlLoader.Load(this);
+        CloseButton.OnPressed += _ => Visible = false;
+    }
+}
+```
+
+<Note>
+  XAML support covers layout and property assignment. Complex bindings and
+  data templates are not supported; wire those up in code-behind.
+</Note>

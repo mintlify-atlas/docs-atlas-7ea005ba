@@ -1,0 +1,190 @@
+---
+title: "Prototypes"
+description: "YAML-defined blueprints for game objects. Learn how to define, inherit, and query prototypes in Robust Toolbox."
+---
+
+Prototypes are YAML-defined data records that the game loads at startup. They act as blueprints — a prototype describes a *kind* of thing (an entity, a tile, a crafting recipe) while instances of that thing live at runtime. The prototype system separates static data from runtime state.
+
+There are two terms to keep in mind:
+
+- **Kind** — the C# type that backs a prototype category, e.g. `EntityPrototype`.
+- **Prototype** — a concrete entry loaded from YAML, e.g. the `chair` entity prototype.
+
+## Defining a prototype kind
+
+Attach `[Prototype]` to a class that implements `IPrototype`. The attribute registers the type with the engine and sets the YAML key used to identify entries of this kind.
+
+```csharp
+using Robust.Shared.Prototypes;
+using Robust.Shared.Serialization.Manager.Attributes;
+
+[Prototype("item")]
+public sealed class ItemPrototype : IPrototype
+{
+    [IdDataField]
+    public string ID { get; private set; } = default!;
+
+    [DataField("displayName")]
+    public string DisplayName { get; private set; } = string.Empty;
+
+    [DataField("stackSize")]
+    public int StackSize { get; private set; } = 1;
+
+    [DataField("weight")]
+    public float Weight { get; private set; } = 1f;
+}
+```
+
+Key points:
+
+- `[IdDataField]` marks the field that maps to the `id:` key in YAML. This is always required and must be unique within a kind.
+- `[DataField]` maps C# properties to YAML keys. The argument is the YAML field name.
+- The class must be `sealed` (or concrete) for the serializer to instantiate it.
+
+## Entity prototypes
+
+`EntityPrototype` is the built-in kind used for spawnable game entities. Its YAML key is `entity`. It implements `IInheritingPrototype`, which enables parent-based inheritance.
+
+```yaml
+- type: entity
+  id: ChairWood
+  name: wooden chair
+  description: A simple wooden chair.
+  components:
+    - type: Sprite
+      sprite: Objects/Furniture/chairs.rsi
+      state: chair
+    - type: Physics
+      bodyType: Static
+    - type: Fixtures
+      fixtures:
+        fix1:
+          shape:
+            !type:PhysShapeAabb
+            bounds: "-0.25,-0.25,0.25,0.25"
+          density: 50
+          mask:
+            - MobMask
+          layer:
+            - MobLayer
+```
+
+## Prototype inheritance
+
+Any prototype kind that implements `IInheritingPrototype` supports a `parent:` field. Data fields from the parent are merged into the child before the child's own values are applied.
+
+```yaml
+- type: entity
+  id: ChairBase
+  abstract: true          # never spawned directly; exists only as a data source
+  components:
+    - type: Physics
+      bodyType: Static
+    - type: Clickable
+
+- type: entity
+  id: ChairWood
+  parent: ChairBase       # inherits Physics + Clickable from ChairBase
+  name: wooden chair
+  components:
+    - type: Sprite
+      sprite: Objects/Furniture/chairs.rsi
+      state: chair
+```
+
+Setting `abstract: true` makes the prototype invisible to `EnumeratePrototypes<T>()` and un-indexable; it exists purely as a data parent.
+
+Multiple parents are supported:
+
+```yaml
+- type: entity
+  id: ChairSpecial
+  parent:
+    - ChairBase
+    - SomeOtherBase
+```
+
+## Using IPrototypeManager
+
+`IPrototypeManager` is the runtime service for accessing loaded prototypes. Inject it via the standard dependency system.
+
+<Tabs>
+  <Tab title="Enumerate all">
+    ```csharp
+    [Dependency] private readonly IPrototypeManager _proto = default!;
+
+    public void ListAllItems()
+    {
+        foreach (var item in _proto.EnumeratePrototypes<ItemPrototype>())
+        {
+            Logger.Info($"{item.ID}: {item.DisplayName}");
+        }
+    }
+    ```
+  </Tab>
+  <Tab title="Index by ID">
+    ```csharp
+    // Throws UnknownPrototypeException if the ID does not exist.
+    var chair = _proto.Index<EntityPrototype>("ChairWood");
+
+    // Returns false instead of throwing; use for untrusted IDs (user input, saves).
+    if (_proto.TryIndex<ItemPrototype>("someItem", out var item))
+    {
+        Logger.Info(item.DisplayName);
+    }
+
+    // Logs an error and returns false if the ID is missing; use for IDs that
+    // *should* exist but might be stale (e.g. a value read from YAML).
+    if (_proto.Resolve<ItemPrototype>(protoId, out var resolved))
+    {
+        // use resolved
+    }
+    ```
+  </Tab>
+  <Tab title="Count & check">
+    ```csharp
+    int total = _proto.Count<ItemPrototype>();
+    bool exists = _proto.HasIndex<ItemPrototype>("ChairWood");
+    ```
+  </Tab>
+</Tabs>
+
+## ProtoId\<T\>
+
+`ProtoId<T>` is a strongly-typed wrapper around a prototype ID string. Storing it instead of a raw `string` communicates intent and enables automatic YAML validation — if the referenced prototype does not exist, the game will report an error during prototype loading.
+
+```csharp
+// In a component or data class:
+[DataField]
+public ProtoId<ItemPrototype> DefaultItem { get; private set; } = "ChairWood";
+
+// Resolving it at runtime:
+var prototype = _proto.Index(DefaultItem); // returns ItemPrototype directly
+```
+
+`ProtoId<T>` is implicitly convertible to and from `string`, so it composes naturally with existing string-based APIs. For entity prototypes specifically, use the `EntProtoId` alias instead of `ProtoId<EntityPrototype>`.
+
+```csharp
+[DataField]
+public EntProtoId SpawnPrototype { get; private set; } = "ChairWood";
+```
+
+## Hot-reloading
+
+Prototypes can be reloaded at runtime (e.g. from the dev console). Subscribe to `IPrototypeManager.PrototypesReloaded` to react to changes:
+
+```csharp
+_proto.PrototypesReloaded += OnPrototypesReloaded;
+
+private void OnPrototypesReloaded(PrototypesReloadedEventArgs args)
+{
+    if (args.WasModified<ItemPrototype>())
+    {
+        // Rebuild any cached data derived from ItemPrototype.
+    }
+}
+```
+
+<Note>
+`PrototypesReloaded` does **not** fire on the initial load at startup. Use it only to react to live edits.
+</Note>

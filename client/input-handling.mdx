@@ -1,0 +1,334 @@
+---
+title: "Input handling"
+description: "How keyboard, mouse, and controller input flows through Robust Toolbox, from raw events to bound key functions and game actions."
+---
+
+## Overview of the input pipeline
+
+Input in Robust Toolbox flows through a two-stage pipeline:
+
+1. **UI layer** — `IUserInterfaceManager` receives every raw event first. If a
+   UI control handles it (returns `true` from its key-bind handler), the event
+   is consumed and does not reach the game.
+2. **Game layer** — Unhandled events are forwarded as `BoundKeyEventArgs`
+   through `IInputManager`, which maps them to `BoundKeyFunction` identifiers
+   and dispatches to registered `InputCmdHandler` instances.
+
+This means hovering over an inventory panel prevents clicks from interacting
+with the world underneath it, without any explicit checks in game systems.
+
+---
+
+## BoundKeyFunction
+
+A `BoundKeyFunction` is a named identifier for a logical input action. It is a
+`string`-backed struct that the input system uses to decouple physical keys from
+game actions.
+
+Engine-defined functions live in `EngineKeyFunctions`
+(`Robust.Shared.Input.EngineKeyFunctions`):
+
+```csharp
+// Movement
+EngineKeyFunctions.MoveUp
+EngineKeyFunctions.MoveDown
+EngineKeyFunctions.MoveLeft
+EngineKeyFunctions.MoveRight
+EngineKeyFunctions.Walk
+
+// World interaction
+EngineKeyFunctions.Use
+EngineKeyFunctions.UseSecondary
+
+// UI
+EngineKeyFunctions.UIClick
+EngineKeyFunctions.UIRightClick
+EngineKeyFunctions.EscapeMenu
+EngineKeyFunctions.CloseModals
+```
+
+Content projects define their own functions using a static class annotated with
+`[KeyFunctions]`:
+
+```csharp
+[KeyFunctions]
+public static class ContentKeyFunctions
+{
+    public static readonly BoundKeyFunction ActivateItemInHand = "ActivateItemInHand";
+    public static readonly BoundKeyFunction Drop                = "Drop";
+    public static readonly BoundKeyFunction ExamineEntity       = "ExamineEntity";
+}
+```
+
+---
+
+## InputCmdHandler
+
+`InputCmdHandler` (`Robust.Shared.Input.Binding.InputCmdHandler`) is the base
+class for all input action handlers. It receives both key-down and key-up
+events via `HandleCmdMessage`.
+
+### Simple state handler
+
+`InputCmdHandler.FromDelegate` creates a handler from plain delegate pairs:
+
+```csharp
+InputCmdHandler.FromDelegate(
+    enabled:  session => StartRunning(session),   // key-down
+    disabled: session => StopRunning(session)     // key-up
+);
+```
+
+### PointerInputCmdHandler
+
+`PointerInputCmdHandler` wraps a callback that also receives world coordinates
+and the entity under the cursor. Use it for click-to-interact actions.
+
+```csharp
+new PointerInputCmdHandler(
+    (session, coords, entityUid) =>
+    {
+        // coords: world-space click position
+        // entityUid: entity under the cursor (may be EntityUid.Invalid)
+        if (!entityUid.IsValid()) return false;
+        InteractWith(session, entityUid);
+        return true; // return true to consume the input
+    },
+    ignoreUp: true // ignore key-up events (default)
+);
+```
+
+---
+
+## Registering bindings with CommandBinds
+
+`CommandBinds` provides a fluent builder for registering multiple handlers in a
+single call. Bindings are owned by a type (usually the registering system) so
+they can all be unregistered at once.
+
+```csharp
+using Robust.Shared.Input.Binding;
+using Robust.Shared.Input;
+
+public sealed class InteractionSystem : EntitySystem
+{
+    public override void Initialize()
+    {
+        base.Initialize();
+
+        CommandBinds.Builder
+            .Bind(EngineKeyFunctions.Use,
+                new PointerInputCmdHandler(HandleUse))
+            .Bind(ContentKeyFunctions.Drop,
+                InputCmdHandler.FromDelegate(HandleDrop))
+            .Bind(ContentKeyFunctions.ExamineEntity,
+                new PointerInputCmdHandler(HandleExamine))
+            .Register<InteractionSystem>();
+    }
+
+    public override void Shutdown()
+    {
+        CommandBinds.Unregister<InteractionSystem>();
+        base.Shutdown();
+    }
+
+    private bool HandleUse(ICommonSession? session, EntityCoordinates coords, EntityUid uid)
+    {
+        if (!uid.IsValid()) return false;
+        // ... perform use interaction
+        return true;
+    }
+
+    private void HandleDrop(ICommonSession? session)
+    {
+        // ... drop held item
+    }
+
+    private bool HandleExamine(ICommonSession? session, EntityCoordinates coords, EntityUid uid)
+    {
+        if (!uid.IsValid()) return false;
+        // ... show examine popup
+        return true;
+    }
+}
+```
+
+### Handler ordering
+
+When multiple systems register handlers for the same `BoundKeyFunction`, the
+`BindBefore` and `BindAfter` overloads control dispatch order:
+
+```csharp
+CommandBinds.Builder
+    // This handler fires before MyOtherSystem's handler for the same function
+    .BindBefore(EngineKeyFunctions.Use, myHandler, typeof(MyOtherSystem))
+    .Register<MySystem>();
+```
+
+---
+
+## Input contexts
+
+Input contexts filter which `BoundKeyFunction`s are active. The root context is
+`"common"` and contains all engine-defined functions. Custom contexts inherit
+from a parent.
+
+```csharp
+[Dependency] private readonly IInputManager _inputManager = default!;
+
+// Create a new context that inherits from "common"
+var gameCtx = _inputManager.Contexts.New("mygame", "common");
+gameCtx.AddFunction(ContentKeyFunctions.ActivateItemInHand);
+gameCtx.AddFunction(ContentKeyFunctions.Drop);
+
+// Activate it (key functions not in the active context are ignored)
+_inputManager.Contexts.SetActiveContext("mygame");
+```
+
+Engine contexts defined in `EngineContexts`:
+
+| Context name | Parent | Extra functions |
+|---|---|---|
+| `"common"` | *(root)* | All engine key functions |
+| `"editor"` | `"common"` | Editor placement and rotation functions |
+| `"human"` | `"common"` | *(no extras; ready for content to extend)* |
+
+---
+
+## Low-level keyboard and mouse events
+
+For cases where `BoundKeyFunction` is too high-level (e.g., the key rebinding
+screen), `IInputManager` exposes raw events:
+
+```csharp
+// Fires for every key event before any other processing
+_inputManager.FirstChanceOnKeyEvent += (keyEvent, keyEventType) =>
+{
+    // return true to block the event from further processing
+    return false;
+};
+
+// Fires after UI, for unhandled bound-key events
+_inputManager.KeyBindStateChanged += args =>
+{
+    // args.KeyFunction, args.State (Up/Down), args.PointerLocation
+};
+```
+
+To check whether a physical key is currently held:
+
+```csharp
+bool held = _inputManager.IsKeyDown(Keyboard.Key.LShift);
+```
+
+---
+
+## Handling input in a UI control
+
+Controls receive input through virtual methods. Override `KeyBindDown` and
+`KeyBindUp` for bound-key events, or `MouseMove` for pointer events.
+
+```csharp
+public sealed class MyInteractiveControl : Control
+{
+    protected override void KeyBindDown(GUIBoundKeyEventArgs args)
+    {
+        if (args.Function == EngineKeyFunctions.UIClick)
+        {
+            Logger.Info($"Clicked at {args.RelativePosition}");
+            args.Handle(); // consume the event; stop propagation
+        }
+    }
+
+    protected override void MouseEntered()
+    {
+        // Mouse moved over this control
+        Modulate = Color.Yellow;
+    }
+
+    protected override void MouseExited()
+    {
+        Modulate = Color.White;
+    }
+}
+```
+
+Calling `args.Handle()` marks the event as consumed. The input manager will
+not forward it to the game layer.
+
+---
+
+## Keyboard focus
+
+Controls opt in to keyboard focus by setting `CanKeyboardFocus = true`. Only
+one control can hold keyboard focus at a time.
+
+```csharp
+// Give focus programmatically
+_uiManager.GrabKeyboardFocus(myLineEdit);
+
+// Release focus
+_uiManager.ReleaseKeyboardFocus();
+
+// Release focus only if myLineEdit has it
+_uiManager.ReleaseKeyboardFocus(myLineEdit);
+```
+
+`IUserInterfaceManager.KeyboardFocused` returns the currently focused control,
+and `ControlFocused` holds the control that received a mouse-button-down event
+and retains hover events until the button is released.
+
+---
+
+## Complete example: key press in an EntitySystem
+
+```csharp
+using Robust.Shared.GameObjects;
+using Robust.Shared.Input;
+using Robust.Shared.Input.Binding;
+using Robust.Shared.IoC;
+using Robust.Shared.Player;
+
+[KeyFunctions]
+public static class SprintKeyFunctions
+{
+    public static readonly BoundKeyFunction Sprint = "Sprint";
+}
+
+public sealed class SprintSystem : EntitySystem
+{
+    private bool _isSprinting;
+
+    public override void Initialize()
+    {
+        base.Initialize();
+
+        CommandBinds.Builder
+            .Bind(SprintKeyFunctions.Sprint,
+                InputCmdHandler.FromDelegate(
+                    enabled:  _ => { _isSprinting = true;  },
+                    disabled: _ => { _isSprinting = false; }))
+            .Register<SprintSystem>();
+
+        // Make sure the function is available in the active context
+        var inputManager = IoCManager.Resolve<IInputManager>();
+        inputManager.Contexts
+            .GetContext("human")
+            .AddFunction(SprintKeyFunctions.Sprint);
+    }
+
+    public override void Shutdown()
+    {
+        CommandBinds.Unregister<SprintSystem>();
+        base.Shutdown();
+    }
+
+    public override void Update(float frameTime)
+    {
+        if (_isSprinting)
+        {
+            // Apply sprint speed modifier this frame
+        }
+    }
+}
+```

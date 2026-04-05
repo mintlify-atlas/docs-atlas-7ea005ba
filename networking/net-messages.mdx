@@ -1,0 +1,300 @@
+---
+title: "Net messages"
+description: "How to define, register, send, and receive raw NetMessage packets in Robust Toolbox for low-level client-server communication."
+---
+
+`NetMessage` is the low-level networking primitive in Robust Toolbox. It maps directly to a single UDP packet and gives you full control over serialization. Use it for one-off commands, handshake traffic, or any situation where the ECS game state pipeline would be excessive overhead.
+
+## When to use NetMessages vs ECS events
+
+| | NetMessages | ECS network events (`RaiseNetworkEvent`) |
+|---|---|---|
+| **Delivery** | Configurable per message group | Always `ReliableOrdered` |
+| **Overhead** | Minimal — you write raw bytes | Higher — goes through ECS event bus |
+| **Use case** | Commands, handshakes, bulk binary data | Game logic events, UI actions |
+| **Registration** | Required (`RegisterNetMessage`) | Not required |
+
+Prefer `RaiseNetworkEvent` for game logic. Reach for `NetMessage` when you need a specific delivery mode, when you want to avoid the ECS overhead entirely, or when you are implementing something that sits below the ECS layer (e.g., engine infrastructure).
+
+## Message groups and delivery
+
+`MsgGroups` determines how Lidgren delivers the message:
+
+| Group | Delivery method | Typical use |
+|---|---|---|
+| `Core` | `ReliableUnordered` | Commands, connect/disconnect |
+| `Entity` | `Unreliable` | Per-tick entity state |
+| `String` | `ReliableOrdered` | Chat messages |
+| `Command` | `ReliableUnordered` | Console commands |
+| `EntityEvent` | `ReliableOrdered` | ECS network events |
+
+You can override `DeliveryMethod` and `SequenceChannel` on your subclass if you need different behavior.
+
+## Defining a NetMessage
+
+Subclass `NetMessage` and implement `ReadFromBuffer` / `WriteToBuffer`. Use the `NetIncomingMessage` / `NetOutgoingMessage` read/write helpers for primitive types. For complex objects, use the `IRobustSerializer` parameter.
+
+```csharp
+public sealed class MsgRequestRespawn : NetMessage
+{
+    // MsgGroup controls delivery reliability
+    public override MsgGroups MsgGroup => MsgGroups.Command;
+
+    // Data fields
+    public string Reason { get; set; } = string.Empty;
+
+    // Deserialize incoming bytes into this object
+    public override void ReadFromBuffer(NetIncomingMessage buffer, IRobustSerializer serializer)
+    {
+        Reason = buffer.ReadString();
+    }
+
+    // Serialize this object into outgoing bytes
+    public override void WriteToBuffer(NetOutgoingMessage buffer, IRobustSerializer serializer)
+    {
+        buffer.Write(Reason);
+    }
+}
+```
+
+<Note>
+The default `MsgName` is the class name (`GetType().Name`). You can override `MsgName` if you need a stable wire identifier that is independent of the class name.
+</Note>
+
+### Using the serializer for complex types
+
+For structured data you do not want to serialize field by field, pass the object through `IRobustSerializer`:
+
+```csharp
+public sealed class MsgSyncConfig : NetMessage
+{
+    public override MsgGroups MsgGroup => MsgGroups.Core;
+
+    public MyConfigData? Config { get; set; }
+
+    public override void ReadFromBuffer(NetIncomingMessage buffer, IRobustSerializer serializer)
+    {
+        var length = buffer.ReadVariableInt32();
+        using var stream = RobustMemoryManager.GetMemoryStream(length);
+        buffer.ReadAlignedMemory(stream, length);
+        stream.Position = 0;
+        serializer.DeserializeDirect(stream, out Config);
+    }
+
+    public override void WriteToBuffer(NetOutgoingMessage buffer, IRobustSerializer serializer)
+    {
+        using var stream = new MemoryStream();
+        serializer.SerializeDirect(stream, Config!);
+        buffer.WriteVariableInt32((int)stream.Length);
+        buffer.Write(stream.ToArray());
+    }
+}
+```
+
+`MyConfigData` must be marked `[Serializable, NetSerializable]` for this to work.
+
+## Registering a message type
+
+Both sides must register every message type they intend to send or receive **before** any connection is established. Registration is typically done in `Initialize()` of an entity system or a manager.
+
+```csharp
+// Register with a receive callback on the server only
+_netManager.RegisterNetMessage<MsgRequestRespawn>(
+    OnRespawnRequested,
+    NetMessageAccept.Server);
+
+// Register without a callback (send-only from this side)
+_netManager.RegisterNetMessage<MsgRequestRespawn>(
+    accept: NetMessageAccept.Client);
+```
+
+`NetMessageAccept` controls on which side the receive callback is actually wired up:
+
+| Value | Meaning |
+|---|---|
+| `Both` | Callback registered on both client and server |
+| `Server` | Callback registered on server only |
+| `Client` | Callback registered on client only |
+
+If you are on the wrong side the callback is silently ignored, but the message type is still registered for sending.
+
+## Sending messages
+
+### Client → server
+
+```csharp
+var msg = new MsgRequestRespawn { Reason = "Died in lava" };
+_netManager.ClientSendMessage(msg);
+```
+
+### Server → one client
+
+```csharp
+var msg = new MsgGrantRespawn { Allowed = true };
+_netManager.ServerSendMessage(msg, channel);   // channel is INetChannel
+```
+
+You can also send directly on the channel:
+
+```csharp
+channel.SendMessage(new MsgGrantRespawn { Allowed = true });
+```
+
+### Server → all clients
+
+```csharp
+_netManager.ServerSendToAll(new MsgServerAnnouncement { Text = "Maintenance in 5 minutes" });
+```
+
+### Server → subset of clients
+
+```csharp
+var recipients = new List<INetChannel> { channelA, channelB };
+_netManager.ServerSendToMany(new MsgTeamUpdate { ... }, recipients);
+```
+
+## Receiving messages
+
+Provide a callback when you call `RegisterNetMessage`. The callback receives the fully deserialized message object:
+
+```csharp
+private void OnRespawnRequested(MsgRequestRespawn msg)
+{
+    // msg.MsgChannel is the INetChannel this arrived on
+    var session = _playerManager.GetSessionByChannel(msg.MsgChannel);
+    Log.Info($"{session.Name} requested respawn: {msg.Reason}");
+
+    // ... process the request and reply
+    var reply = new MsgGrantRespawn { Allowed = true };
+    msg.MsgChannel.SendMessage(reply);
+}
+```
+
+## Complete example
+
+Below is a worked example: a client asks the server to broadcast an announcement, and the server relays it to all connected players.
+
+### Shared (define the messages)
+
+```csharp
+// Client -> server request
+public sealed class MsgAnnounceRequest : NetMessage
+{
+    public override MsgGroups MsgGroup => MsgGroups.Command;
+
+    public string Text { get; set; } = string.Empty;
+
+    public override void ReadFromBuffer(NetIncomingMessage buffer, IRobustSerializer serializer)
+        => Text = buffer.ReadString();
+
+    public override void WriteToBuffer(NetOutgoingMessage buffer, IRobustSerializer serializer)
+        => buffer.Write(Text);
+}
+
+// Server -> all clients broadcast
+public sealed class MsgAnnouncement : NetMessage
+{
+    public override MsgGroups MsgGroup => MsgGroups.String;
+
+    public string Text { get; set; } = string.Empty;
+    public string SenderName { get; set; } = string.Empty;
+
+    public override void ReadFromBuffer(NetIncomingMessage buffer, IRobustSerializer serializer)
+    {
+        Text = buffer.ReadString();
+        SenderName = buffer.ReadString();
+    }
+
+    public override void WriteToBuffer(NetOutgoingMessage buffer, IRobustSerializer serializer)
+    {
+        buffer.Write(Text);
+        buffer.Write(SenderName);
+    }
+}
+```
+
+### Server system
+
+```csharp
+public sealed class AnnouncementServerSystem : EntitySystem
+{
+    [Dependency] private readonly IServerNetManager _netManager = default!;
+    [Dependency] private readonly ISharedPlayerManager _playerManager = default!;
+
+    public override void Initialize()
+    {
+        base.Initialize();
+
+        // Accept requests from clients; ignore the callback on the client side
+        _netManager.RegisterNetMessage<MsgAnnounceRequest>(
+            OnAnnounceRequest,
+            NetMessageAccept.Server);
+
+        // Register the broadcast type for sending (no callback needed server-side)
+        _netManager.RegisterNetMessage<MsgAnnouncement>(
+            accept: NetMessageAccept.Client);
+    }
+
+    private void OnAnnounceRequest(MsgAnnounceRequest msg)
+    {
+        var session = _playerManager.GetSessionByChannel(msg.MsgChannel);
+
+        var broadcast = new MsgAnnouncement
+        {
+            Text = msg.Text,
+            SenderName = session.Name,
+        };
+
+        _netManager.ServerSendToAll(broadcast);
+    }
+}
+```
+
+### Client system
+
+```csharp
+public sealed class AnnouncementClientSystem : EntitySystem
+{
+    [Dependency] private readonly IClientNetManager _netManager = default!;
+
+    public override void Initialize()
+    {
+        base.Initialize();
+
+        // Register the request type for sending (no callback needed client-side)
+        _netManager.RegisterNetMessage<MsgAnnounceRequest>(
+            accept: NetMessageAccept.Server);
+
+        // Receive broadcasts from the server
+        _netManager.RegisterNetMessage<MsgAnnouncement>(
+            OnAnnouncement,
+            NetMessageAccept.Client);
+    }
+
+    public void SendAnnouncement(string text)
+    {
+        _netManager.ClientSendMessage(new MsgAnnounceRequest { Text = text });
+    }
+
+    private void OnAnnouncement(MsgAnnouncement msg)
+    {
+        Log.Info($"[Announcement from {msg.SenderName}] {msg.Text}");
+    }
+}
+```
+
+<Warning>
+Message types must be registered on both sides even if only one side sends. A side that does not register a type it receives will silently drop the packet and log a warning.
+</Warning>
+
+## Bandwidth monitoring
+
+`INetManager` tracks per-type bandwidth usage you can query at runtime:
+
+```csharp
+// Bytes sent/received per message type since last reset
+IReadOnlyDictionary<Type, long> usage = _netManager.MessageBandwidthUsage;
+_netManager.ResetBandwidthMetrics();
+```
+
+Use this to identify which message types are dominating your bandwidth budget.

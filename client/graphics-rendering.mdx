@@ -1,0 +1,392 @@
+---
+title: "Graphics and rendering"
+description: "How Robust Toolbox renders entities, overlays, shaders, and lights using the Clyde OpenGL backend."
+---
+
+<Note>
+  All rendering systems described on this page are client-only. None of the
+  types in `Robust.Client.Graphics` are available on the server or in shared
+  code.
+</Note>
+
+## The Clyde rendering engine
+
+Clyde is the OpenGL-backed rendering engine that powers all visual output in
+Robust Toolbox. Game code interacts with it through the `IClyde` interface
+(`Robust.Client.Graphics.IClyde`), which is registered in the IoC container.
+
+Key responsibilities of `IClyde`:
+
+- Managing the main window and any additional windows (`IClydeWindow`)
+- Loading and creating GPU textures (`OwnedTexture`, `CreateBlankTexture`)
+- Creating off-screen render targets (`IRenderTexture`)
+- Creating and managing viewports (`IClydeViewport`)
+- Taking screenshots synchronously or asynchronously
+- Applying post-process blur passes (`BlurRenderTarget`)
+- Managing the hardware cursor
+
+```csharp
+// Injected via IoC
+[Dependency] private readonly IClyde _clyde = default!;
+
+// Take a screenshot asynchronously
+var image = await _clyde.ScreenshotAsync(ScreenshotType.finalScreen);
+image.SaveAsPng("screenshot.png");
+
+// Create a render target for off-screen rendering
+var target = _clyde.CreateRenderTarget(
+    new Vector2i(512, 512),
+    new RenderTargetFormatParameters(RenderTargetColorFormat.Rgba8Srgb));
+```
+
+Window events are exposed as C# events on `IClyde`:
+
+| Event | Description |
+|---|---|
+| `OnWindowResized` | Fired when the main window is resized |
+| `OnWindowFocused` | Fired when window focus changes |
+| `OnWindowScaleChanged` | Fired when the OS content scale changes |
+
+---
+
+## RSI: Robust Station Image
+
+RSI files are sprite sheets that bundle multiple icon **states** and
+**directions** into a single asset. Each `.rsi` is a directory containing:
+
+- A `meta.json` file describing the sprite size and state metadata
+- One or more `.png` sprite sheets
+
+The engine loads RSI files into `RSI` objects (`Robust.Client.Graphics.RSI`).
+An `RSI` is a collection of `RSI.State` objects keyed by a `StateId` (a
+string name). Each state holds a 2D array of textures: one dimension for
+directions, the other for animation frames.
+
+<Tabs>
+  <Tab title="RSI meta.json">
+    ```yaml
+    # meta.json inside mysprite.rsi/
+    {
+      "version": 1,
+      "license": "CC-BY-SA-3.0",
+      "copyright": "My Project",
+      "size": { "x": 32, "y": 32 },
+      "states": [
+        {
+          "name": "idle",
+          "directions": 4
+        },
+        {
+          "name": "walking",
+          "directions": 4,
+          "delays": [[0.1, 0.1, 0.1, 0.1]]
+        },
+        {
+          "name": "dead",
+          "directions": 1
+        }
+      ]
+    }
+    ```
+  </Tab>
+  <Tab title="SpriteComponent in YAML">
+    ```yaml
+    # Entity prototype
+    - type: entity
+      id: MyEntity
+      components:
+        - type: Sprite
+          sprite: Objects/mysprite.rsi
+          state: idle
+          drawdepth: Mobs
+    ```
+  </Tab>
+  <Tab title="SpriteComponent in C#">
+    ```csharp
+    // Access state data from C#
+    var rsi = resourceCache.GetResource<RSIResource>(
+        new ResPath("/Textures/Objects/mysprite.rsi")).RSI;
+
+    if (rsi.TryGetState("idle", out var state))
+    {
+        // state.RsiDirections == RsiDirectionType.Dir4
+        // state.IsAnimated     == false (single frame)
+        var frame = state.GetFrame(RsiDirection.South, 0);
+    }
+    ```
+  </Tab>
+</Tabs>
+
+### Direction types
+
+| Value | Directions |
+|---|---|
+| `Dir1` | One direction (no rotation) |
+| `Dir4` | South, North, East, West |
+| `Dir8` | All 8 cardinal and diagonal directions |
+
+---
+
+## SpriteComponent
+
+`SpriteComponent` (`Robust.Client.GameObjects.SpriteComponent`) is the primary
+component for rendering entities. It supports multiple ordered **layers**, each
+of which can reference a different RSI state, texture, color, shader, scale,
+rotation, and offset.
+
+```csharp
+// SpriteComponent data fields (set in YAML or via SpriteSystem)
+[DataField("sprite")]      ResPath?  RsiPath      // Path to the .rsi directory
+[DataField("state")]       string?   State        // The state name within the RSI
+[DataField("drawdepth")]   int       DrawDepth    // Render ordering (see below)
+[DataField("color")]       Color     Color        // Per-sprite color modulation
+[DataField("visible")]     bool      Visible      // Show or hide the entire sprite
+[DataField("layers")]      List<PrototypeLayerData>  Layers  // Multi-layer config
+```
+
+Mutate sprite state through `SpriteSystem` rather than the component directly:
+
+```csharp
+[Dependency] private readonly SpriteSystem _sprite = default!;
+
+// Change what state is shown
+_sprite.LayerSetState(entity, 0, new RSI.StateId("walking"));
+
+// Tint a layer
+_sprite.LayerSetColor(entity, 0, Color.Red);
+
+// Show/hide the whole sprite
+_sprite.SetVisible(entity, false);
+```
+
+### Layers
+
+Each layer in `SpriteComponent.Layers` is a `PrototypeLayerData` and can
+independently specify:
+
+- `sprite` / `state` — RSI path and state name
+- `texture` — a flat PNG texture instead of an RSI state
+- `shader` — a named `ShaderPrototype` to apply to that layer
+- `color` — per-layer color modulation
+- `scale`, `rotation`, `offset` — local transform overrides
+- `visible` — show or hide this layer without affecting others
+- `map` — string keys used to identify layers at runtime
+
+---
+
+## Draw depth
+
+`DrawDepth` (`Robust.Shared.GameObjects.DrawDepth`) controls the render
+ordering of sprites. It is an integer with a named constant of `Default = 0`.
+
+Content projects define their own draw depth enum tagged with
+`[ConstantsFor(typeof(DrawDepth))]`, allowing values like `Floors`, `Walls`,
+`Mobs`, `Items`, and so on. Higher values are drawn on top of lower values.
+
+```yaml
+# YAML prototype
+- type: entity
+  components:
+    - type: Sprite
+      drawdepth: Mobs   # maps to a content-defined constant
+```
+
+```csharp
+// In C# via SpriteSystem
+_sprite.SetDrawDepth(entity, DrawDepth.Default);
+```
+
+---
+
+## Overlays
+
+Overlays allow you to draw arbitrary graphics during the render pass without
+attaching them to any entity. They are managed by `IOverlayManager` and can
+draw in different coordinate spaces.
+
+### Overlay spaces
+
+| `OverlaySpace` value | When drawn | Handle type |
+|---|---|---|
+| `ScreenSpace` | After the world, in screen pixels | `DrawingHandleScreen` |
+| `ScreenSpaceBelowWorld` | Before the world, in screen pixels | `DrawingHandleScreen` |
+| `WorldSpace` | During world rendering, in world units | `DrawingHandleWorld` |
+| `WorldSpaceBelowEntities` | Before entities, in world units | `DrawingHandleWorld` |
+
+`ZIndex` controls draw order among overlays sharing the same space. Overlays
+with a lower `ZIndex` are drawn first.
+
+### Example: a custom screen-space overlay
+
+```csharp
+using Robust.Client.Graphics;
+using Robust.Shared.Enums;
+using Robust.Shared.IoC;
+using Robust.Shared.Maths;
+
+public sealed class HealthBarOverlay : Overlay
+{
+    // Draw in screen space (pixel coordinates)
+    public override OverlaySpace Space => OverlaySpace.ScreenSpace;
+
+    protected internal override void Draw(in OverlayDrawArgs args)
+    {
+        var handle = args.ScreenHandle;
+        var bounds = args.ViewportBounds;
+
+        // Draw a red rectangle in the bottom-left corner
+        handle.DrawRect(
+            new UIBox2(10, bounds.Bottom - 30, 110, bounds.Bottom - 10),
+            Color.Red);
+
+        // Draw a texture
+        // handle.DrawTexture(myTexture, new Vector2(10, 10));
+    }
+}
+```
+
+Register and remove it via `IOverlayManager`:
+
+```csharp
+[Dependency] private readonly IOverlayManager _overlayManager = default!;
+
+// Add when the system initializes
+_overlayManager.AddOverlay(new HealthBarOverlay());
+
+// Remove when shutting down
+_overlayManager.RemoveOverlay<HealthBarOverlay>();
+```
+
+### Requesting the screen texture
+
+If your overlay needs to sample the current framebuffer (for post-process
+effects), set `RequestScreenTexture = true`. The texture is then available as
+`ScreenTexture` inside `Draw`. This has a performance cost because it requires
+a framebuffer copy.
+
+```csharp
+public override bool RequestScreenTexture { get; set; } = true;
+
+protected internal override void Draw(in OverlayDrawArgs args)
+{
+    if (ScreenTexture == null) return;
+    var handle = args.ScreenHandle;
+    // Use ScreenTexture as a uniform in a shader, etc.
+}
+```
+
+---
+
+## Shaders
+
+Robust Toolbox uses a GLSL dialect called **SWSL** (Space Wizards Shader
+Language). Shaders are stored as `.swsl` files and referenced by
+`ShaderPrototype` definitions.
+
+### Writing a shader (.swsl)
+
+SWSL exposes built-in variables and helper functions. The fragment entry point
+is `fragment()` rather than `main()`.
+
+```glsl
+// Resources/Shaders/grayscale.swsl
+
+uniform highp float amount; // 0.0 = full color, 1.0 = full grayscale
+
+void fragment()
+{
+    highp vec4 color = zTexture(UV); // sample the sprite texture at UV
+    highp float gray = dot(color.rgb, vec3(0.299, 0.587, 0.114));
+    COLOR = vec4(mix(color.rgb, vec3(gray), amount), color.a);
+}
+```
+
+### Defining a ShaderPrototype
+
+```yaml
+# Resources/Prototypes/Shaders/grayscale.yml
+- type: shader
+  id: Grayscale
+  kind: source
+  path: /Shaders/grayscale.swsl
+  params:
+    amount: 0.0
+```
+
+`kind` can be `source` (custom `.swsl` file) or `canvas` (wraps the built-in
+default-sprite shader with optional lighting mode).
+
+| Field | Description |
+|---|---|
+| `kind` | `source` or `canvas` |
+| `path` | Path to the `.swsl` file (required for `source`) |
+| `params` | Default uniform values |
+| `light_mode` | `unshaded` to skip lighting (canvas kind only) |
+| `blend_mode` | Blending equation override |
+
+### Applying shaders at runtime
+
+```csharp
+[Dependency] private readonly IPrototypeManager _proto = default!;
+
+// Get a shared (immutable) instance
+var shader = _proto.Index<ShaderPrototype>("Grayscale").Instance();
+
+// Get a unique (mutable) instance to set parameters on
+var uniqueShader = _proto.Index<ShaderPrototype>("Grayscale").InstanceUnique();
+uniqueShader.SetParameter("amount", 0.8f);
+
+// Apply to a drawing handle
+handle.UseShader(uniqueShader);
+handle.DrawTexture(myTexture, Vector2.Zero);
+handle.UseShader(null); // restore default
+```
+
+---
+
+## Lights
+
+`PointLightComponent` (`Robust.Client.GameObjects.PointLightComponent`)
+attaches a dynamic point light to an entity. It is a networked component, so
+the server can author light state that the client renders.
+
+### Configuration
+
+```yaml
+- type: entity
+  components:
+    - type: PointLight
+      enabled: true
+      color: "#FFD700"   # warm yellow
+      radius: 5.0        # in world units
+      energy: 1.0        # brightness multiplier
+      softness: 1.0
+      falloff: 6.8       # higher = faster drop-off
+      castShadows: true
+      mask: /Textures/Effects/LightMasks/cone.png  # optional mask texture
+      autoRot: false     # set true for directional lights like flashlights
+```
+
+### Key properties
+
+| Property | Type | Description |
+|---|---|---|
+| `Color` | `Color` | Light color (default white) |
+| `Radius` | `float` | Maximum reach in world units (default 5) |
+| `Energy` | `float` | Brightness multiplier (default 1) |
+| `Softness` | `float` | Edge softness (default 1) |
+| `Falloff` | `float` | Attenuation steepness (default 6.8) |
+| `CurveFactor` | `float` | `0` = realistic falloff, `1` = spherical (default 0) |
+| `CastShadows` | `bool` | Whether to cast shadows via occlusion geometry |
+| `MaskPath` | `string?` | Texture whose red channel masks the light shape |
+| `MaskAutoRotate` | `bool` | Rotate the mask with the entity |
+
+Lights can be toggled and have their properties animated at runtime via
+`SharedPointLightSystem`:
+
+```csharp
+[Dependency] private readonly SharedPointLightSystem _lights = default!;
+
+_lights.SetEnabled(entity, true);
+_lights.SetRadius(entity, 8f);
+```

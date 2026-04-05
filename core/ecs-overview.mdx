@@ -1,0 +1,136 @@
+---
+title: "ECS overview"
+description: "An introduction to the Entity Component System architecture used in Robust Toolbox: how entities, components, and systems fit together."
+---
+
+Robust Toolbox is built on an **Entity Component System** (ECS) architecture. Understanding the three pillars — entities, components, and systems — is the foundation for all gameplay code.
+
+## The three pillars
+
+| Pillar | Type | Role |
+|---|---|---|
+| **Entity** | `EntityUid` | A unique integer ID. Holds no data itself. |
+| **Component** | `Component` subclass | A data container attached to an entity. |
+| **System** | `EntitySystem` subclass | Logic that operates on components. |
+
+An entity on its own is nothing more than an ID. It becomes meaningful only through the components attached to it. Systems then query for entities that have specific components and act on that data.
+
+```
+EntityUid (e.g. 42)
+ ├── HealthComponent   { HitPoints = 100, MaxHitPoints = 100 }
+ ├── TransformComponent { LocalPosition = (3, 5), ... }
+ └── SpriteComponent    { ... }
+```
+
+Systems never store per-entity state themselves. All state lives in components.
+
+## EntityUid — the entity ID
+
+`EntityUid` is a lightweight readonly struct wrapping a single `int`. It is the handle you pass everywhere to refer to a specific entity.
+
+```csharp EntityUid.cs
+// An entity identifier. All entity operations go through IEntityManager.
+public readonly struct EntityUid : IEquatable<EntityUid>
+{
+    public readonly int Id;
+
+    public static readonly EntityUid Invalid = new(0);
+
+    public bool Valid => IsValid();
+
+    public bool IsValid() => Id > 0;
+}
+```
+
+<Warning>
+  `EntityUid` values are local to a single `IEntityManager` instance. They are **not** globally unique across server and client, or across game sessions. For network-safe IDs use `NetEntity`.
+</Warning>
+
+## Entity\<T\> — the typed entity tuple
+
+APIs that need to guarantee an entity has a particular component use the `Entity<T>` family of record structs. They bundle an `EntityUid` together with one or more pre-fetched component references.
+
+```csharp Entity.cs
+// A uid + one component looked up in advance.
+public record struct Entity<T> where T : IComponent?
+{
+    public EntityUid Owner;
+    public T Comp;
+}
+
+// Up to eight components are supported:
+// Entity<T1, T2>  Entity<T1, T2, T3>  ...  Entity<T1, ..., T8>
+```
+
+`Entity<T>` implicitly converts to `EntityUid`, so you can pass it anywhere an `EntityUid` is expected. It also deconstructs cleanly:
+
+```csharp
+// Deconstruct into uid + component
+var (uid, health) = myEntity;
+
+// Implicit cast to EntityUid
+EntityUid uid = myEntity;
+
+// Implicit cast to component
+HealthComponent health = myEntity;
+```
+
+The `Dirty` overloads on `IEntityManager` accept `Entity<T>` directly, making it the preferred way to work with entities inside systems:
+
+```csharp
+public void Dirty<T>(Entity<T> ent, MetaDataComponent? meta = null) where T : IComponent;
+```
+
+## The EntityEventBus — communication between systems
+
+Systems communicate by raising and subscribing to events on the `EntityEventBus`. There are two scopes of events:
+
+- **Local events** — processed within the same process (server or client).
+- **Network events** — serialized and sent to remote endpoints.
+
+Events can be **directed** (aimed at one entity and its components) or **broadcast** (delivered to all subscribers of that event type).
+
+```csharp
+// Broadcast a local event to all subscribers
+RaiseLocalEvent(new MyGameEvent { ... });
+
+// Directed local event — only handlers registered for this entity's components fire
+RaiseLocalEvent(uid, new MyComponentEvent { ... }, broadcast: false);
+
+// Queue a network event to be sent to all clients
+RaiseNetworkEvent(new SyncStateEvent { ... });
+```
+
+Because all inter-system communication goes through the event bus, systems remain decoupled from each other.
+
+## Putting it all together
+
+```csharp ExampleSystem.cs
+public sealed class HealthSystem : EntitySystem
+{
+    // Subscribe to a directed component event in Initialize()
+    public override void Initialize()
+    {
+        base.Initialize();
+        SubscribeLocalEvent<HealthComponent, DamageEvent>(OnDamage);
+    }
+
+    private void OnDamage(EntityUid uid, HealthComponent health, ref DamageEvent args)
+    {
+        health.HitPoints -= args.Amount;
+        Dirty(uid, health); // mark component dirty so the network syncs it
+
+        if (health.HitPoints <= 0)
+            RaiseLocalEvent(uid, new EntityDiedEvent(), broadcast: true);
+    }
+}
+```
+
+<CardGroup cols={2}>
+  <Card title="Entity systems" icon="gears" href="/core/entity-systems">
+    Learn how to write systems, subscribe to events, and control update order.
+  </Card>
+  <Card title="Components" icon="database" href="/core/components">
+    Learn how to define components, use DataField, and handle networking.
+  </Card>
+</CardGroup>

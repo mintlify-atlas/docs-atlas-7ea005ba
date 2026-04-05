@@ -1,0 +1,99 @@
+{
+  "projectType": "framework",
+  "projectName": "Robust Toolbox",
+  "projectDescription": "A C# multiplayer game engine powering Space Station 14, featuring an Entity-Component-System architecture, built-in networking, physics, rendering, and a YAML-driven prototype system.",
+  "theme": "aspen",
+  "primaryColor": "#e3342c",
+  "lightColor": "#9cc0e1",
+  "darkColor": "#dc7474",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Getting Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "project-structure"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "core/ecs-overview",
+              "core/entity-systems",
+              "core/components",
+              "core/ioc-dependency-injection"
+            ]
+          },
+          {
+            "group": "Gameplay Systems",
+            "pages": [
+              "systems/prototypes",
+              "systems/map-format",
+              "systems/physics",
+              "systems/containers",
+              "systems/audio"
+            ]
+          },
+          {
+            "group": "Networking",
+            "pages": [
+              "networking/overview",
+              "networking/game-states",
+              "networking/net-messages"
+            ]
+          },
+          {
+            "group": "Client & Rendering",
+            "pages": [
+              "client/graphics-rendering",
+              "client/user-interface",
+              "client/input-handling"
+            ]
+          },
+          {
+            "group": "Advanced Topics",
+            "pages": [
+              "advanced/serialization",
+              "advanced/toolshed-console",
+              "advanced/sandboxing",
+              "advanced/replays",
+              "advanced/localization"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Entity-Component-System (ECS) architecture with networked game state",
+    "Built-in client-server multiplayer networking via Lidgren.Network",
+    "YAML-driven prototype and serialization system for data-driven content",
+    "OpenGL rendering engine (Clyde) with RSI sprite support and GLSL shaders",
+    "Box2D-based physics engine with broad-phase collision detection",
+    "IoC dependency injection container for decoupled service architecture",
+    "Toolshed scripting console for in-game debugging and administration",
+    "Tile-based map format with chunk encoding and entity serialization",
+    "Content sandboxing for secure mod/content loading",
+    "Fluent-based localization system for multilingual support"
+  ],
+  "publicApiSurface": [
+    "EntitySystem (abstract base for all gameplay systems)",
+    "IEntityManager (entity lifecycle, spawning, querying)",
+    "IComponent / Component (base for all components)",
+    "IoCManager (dependency injection: Register, Resolve, BuildGraph)",
+    "IPrototypeManager (EnumeratePrototypes, Index, TryIndex)",
+    "INetManager / IClientNetManager / IServerNetManager (networking)",
+    "EntityEventBus (RaiseLocalEvent, RaiseNetworkEvent, Subscribe)",
+    "IMapManager (map/grid management and queries)",
+    "IConfigurationManager / CVarDef (CVar configuration system)",
+    "IUserInterfaceManager (UI screens, controls, theming)",
+    "ToolshedManager (in-game console and command registration)",
+    "IRobustSerializer / ISerializationManager (YAML serialization)",
+    "IReplayRecordingManager (replay recording and playback)",
+    "ILocalizationManager (Fluent localization)"
+  ]
+}

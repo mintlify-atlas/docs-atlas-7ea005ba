@@ -1,80 +1,154 @@
 ---
 title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+description: "Set up a Robust Toolbox project from a template, build it, and write your first EntitySystem."
 ---
 
-## Get started in three steps
+This guide walks you from zero to a running server and client with your own entity system printing a message on startup.
 
-Get your documentation site running locally and make your first customization.
+<Note>
+  Robust Toolbox does not run standalone. You must start from a template repository that references the engine as a submodule.
+</Note>
 
-### Step 1: Set up your local environment
+<Steps>
+  <Step title="Install prerequisites">
+    You need:
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+    - [.NET 9 SDK](https://dotnet.microsoft.com/download) or later
+    - [Git](https://git-scm.com/) with submodule support
 
-### Step 2: Deploy your changes
+    Verify your installation:
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+    ```bash
+    dotnet --version
+    git --version
+    ```
+  </Step>
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+  <Step title="Clone a template repository">
+    Choose the template that matches your project type.
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+    **Multiplayer** (dedicated server + client):
 
-### Step 3: Go live
+    ```bash
+    git clone --recursive https://github.com/space-wizards/RobustToolboxTemplate.git MyGame
+    cd MyGame
+    ```
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+    **Singleplayer** (no networking layer):
+
+    ```bash
+    git clone --recursive https://github.com/space-wizards/RobustToolboxTemplateSingleplayer.git MyGame
+    cd MyGame
+    ```
+
+    The `--recursive` flag clones RobustToolbox as a submodule into `RobustToolbox/`. Do not omit it.
+
+    <Note>
+      If you cloned without `--recursive`, run `git submodule update --init --recursive` inside the repository to fetch the engine.
+    </Note>
+  </Step>
+
+  <Step title="Build and run the server">
+    Build the server content assembly:
+
+    ```bash
+    dotnet build Content.Server/Content.Server.csproj
+    ```
+
+    Then run the server:
+
+    ```bash
+    dotnet run --project Content.Server/Content.Server.csproj
+    ```
+
+    You should see log output as the server initialises, loads prototypes, and starts listening for connections. The default port is `1212`.
+
+    <Tip>
+      On first run the engine mounts `Resources/` from both the engine submodule and your content directory. If you see errors about missing resources, confirm the submodule was checked out correctly.
+    </Tip>
+  </Step>
+
+  <Step title="Connect a client">
+    In a second terminal, build and run the client:
+
+    ```bash
+    dotnet build Content.Client/Content.Client.csproj
+    dotnet run --project Content.Client/Content.Client.csproj
+    ```
+
+    The client window opens. Connect to `localhost` on port `1212` using the in-game connect dialog or by passing `--connect localhost` on the command line.
+
+    <Note>
+      The client and server must be built from the same codebase revision. Mismatched content assemblies will cause a connection failure.
+    </Note>
+  </Step>
+
+  <Step title="Create your first EntitySystem">
+    Entity systems are the primary way to add gameplay logic. Open `Content.Shared/` (or `Content.Server/` for server-only logic) and create a new file:
+
+    ```csharp
+    // Content.Shared/HelloWorldSystem.cs
+    using Robust.Shared.GameObjects;
+    using Robust.Shared.IoC;
+    using Robust.Shared.Log;
+
+    namespace Content.Shared;
+
+    public sealed class HelloWorldSystem : EntitySystem
+    {
+        public override void Initialize()
+        {
+            base.Initialize();
+            Log.Info("Hello, World! HelloWorldSystem has initialised.");
+        }
+    }
+    ```
+
+    The engine discovers and instantiates all types that inherit from `EntitySystem` in any loaded content assembly. You do not need to register it manually.
+
+    Rebuild and restart the server. Look for your message in the log output:
+
+    ```
+    [INFO] system.hello_world: Hello, World! HelloWorldSystem has initialised.
+    ```
+
+    <Tip>
+      The sawmill name is derived automatically from the class name. `HelloWorldSystem` becomes `system.hello_world`. You can override it by overriding the `SawmillName` property on your system.
+    </Tip>
+
+    To react to events, subscribe in `Initialize()`:
+
+    ```csharp
+    public sealed class HelloWorldSystem : EntitySystem
+    {
+        public override void Initialize()
+        {
+            base.Initialize();
+            SubscribeLocalEvent<ComponentStartup>(OnStartup);
+        }
+
+        private void OnStartup(ComponentStartup args)
+        {
+            Log.Debug("An entity was initialised.");
+        }
+    }
+    ```
+  </Step>
+</Steps>
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="ECS overview" icon="cubes" href="/core/ecs-overview">
+    Learn the entity, component, and system model in depth.
+  </Card>
+  <Card title="Project structure" icon="folder-tree" href="/project-structure">
+    Understand the shared/client/server split and the Resources/ layout.
+  </Card>
+  <Card title="Prototypes" icon="database" href="/systems/prototypes">
+    Define entity templates in YAML and spawn them in code.
+  </Card>
+  <Card title="Networking" icon="network-wired" href="/networking/overview">
+    Learn how component state is synchronised from server to clients.
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

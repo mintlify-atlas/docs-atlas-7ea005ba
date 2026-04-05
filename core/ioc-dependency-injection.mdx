@@ -1,0 +1,216 @@
+---
+title: "Dependency injection"
+description: "How IoCManager and IDependencyCollection work in Robust Toolbox: registering services, resolving dependencies, field injection with [Dependency], and BuildGraph."
+---
+
+Robust Toolbox uses an inversion-of-control (IoC) container to decouple systems from their concrete implementations. The static `IoCManager` class is the main entry point.
+
+## How it works
+
+Instead of writing:
+
+```csharp
+var entityManager = new EntityManager(); // tightly coupled
+```
+
+You declare what you need by interface and the container provides it:
+
+```csharp
+[Dependency] private readonly IEntityManager _entityManager = default!;
+```
+
+This makes shared code work on both client and server, and makes unit testing straightforward because any service can be swapped for a mock.
+
+## IoCManager and IDependencyCollection
+
+`IoCManager` is a **static wrapper** around a **thread-local** `IDependencyCollection`. Each thread that uses IoC must have its own collection initialized first.
+
+```csharp IoCManager.cs
+public static class IoCManager
+{
+    // Thread-local collection — null if InitThread() has not been called
+    public static IDependencyCollection? Instance => ...;
+
+    // Initialize IoC on the current thread (creates a new collection)
+    public static IDependencyCollection InitThread() { ... }
+
+    // Attach an existing collection to the current thread
+    public static void InitThread(IDependencyCollection collection, bool replaceExisting = false) { ... }
+}
+```
+
+<Warning>
+  `IoCManager` is **thread-local**. Do not call it from thread-pool threads (e.g. inside `Task.Run`) unless you have explicitly initialized IoC for that thread with `InitThread`. In most gameplay code you will never need to do this — use `[Dependency]` field injection instead.
+</Warning>
+
+## Registering services
+
+Register services before calling `BuildGraph()`. All registrations must happen on the thread that owns the container.
+
+```csharp
+// Map an interface to an implementation
+IoCManager.Register<IEntityManager, EntityManager>();
+
+// Register a concrete class as itself (interface == implementation)
+IoCManager.Register<MyService>();
+
+// Register with a factory delegate
+IoCManager.Register<IMyService, MyService>(() => new MyService(someArg));
+
+// Register an already-constructed instance
+IoCManager.RegisterInstance<IMyService>(existingInstance);
+```
+
+The full `IDependencyCollection` interface:
+
+```csharp IDependencyCollection.cs
+public interface IDependencyCollection
+{
+    void Register<TInterface, TImplementation>(bool overwrite = false)
+        where TImplementation : class, TInterface
+        where TInterface : class;
+
+    void Register<TInterface, TImplementation>(
+        DependencyFactoryDelegate<TImplementation> factory,
+        bool overwrite = false)
+        where TImplementation : class, TInterface
+        where TInterface : class;
+
+    void RegisterInstance<TInterface>(object implementation, bool overwrite = false)
+        where TInterface : class;
+
+    void BuildGraph();
+
+    T Resolve<T>();
+    void InjectDependencies(object obj, bool oneOff = false);
+}
+```
+
+## BuildGraph()
+
+After all registrations are complete, call `BuildGraph()` to construct the object graph. This instantiates every registered type and injects their `[Dependency]` fields.
+
+```csharp
+IoCManager.Register<IEntityManager, EntityManager>();
+IoCManager.Register<IMapManager, MapManager>();
+// ... more registrations ...
+
+IoCManager.BuildGraph(); // builds everything — must be called before Resolve<T>()
+```
+
+<Note>
+  `RegisterInstance` with `deferredInject = false` (the default) does **not** require `BuildGraph()` — the instance is available immediately. `Register<TInterface, TImplementation>()` always requires `BuildGraph()` first.
+</Note>
+
+## Resolving services
+
+### Manual resolve
+
+```csharp
+var entityManager = IoCManager.Resolve<IEntityManager>();
+```
+
+Use the ref overload to cache a resolve with a null-coalescing pattern:
+
+```csharp
+private IEntityManager? _entityManager;
+
+public void DoSomething()
+{
+    IoCManager.Resolve(ref _entityManager); // resolves only if null
+    _entityManager.SpawnEntity(...);
+}
+```
+
+### Field injection with [Dependency]
+
+Apply `[Dependency]` to a field in any class that is constructed by the IoC container (entity systems, managers, etc.). The container fills the fields before `Initialize()` is called.
+
+```csharp DependencyAttribute.cs
+// Marks a field to be filled by the IoC container.
+// Recommended to use readonly fields.
+[AttributeUsage(AttributeTargets.Field)]
+public sealed class DependencyAttribute : Attribute { }
+```
+
+```csharp MySystem.cs
+using Robust.Shared.GameObjects;
+using Robust.Shared.IoC;
+
+public sealed class MySystem : EntitySystem
+{
+    // These are injected automatically — EntitySystem already declares
+    // EntityManager, LogManager, and Loc, but you can add your own:
+    [Dependency] private readonly IMyCustomService _myService = default!;
+
+    public override void Initialize()
+    {
+        base.Initialize();
+        // _myService is ready to use here
+        _myService.DoSetup();
+    }
+}
+```
+
+The `EntitySystem` base class itself uses `[Dependency]` for its own built-in services:
+
+```csharp EntitySystem.cs
+public abstract partial class EntitySystem : IEntitySystem, IPostInjectInit
+{
+    [Dependency] protected readonly EntityManager EntityManager = default!;
+    [Dependency] protected readonly ILogManager LogManager = default!;
+    [Dependency] protected readonly ILocalizationManager Loc = default!;
+}
+```
+
+## Running code after injection — IPostInjectInit
+
+If you need to run initialization code immediately after all `[Dependency]` fields have been filled — but before the system's `Initialize()` is called — implement `IPostInjectInit`:
+
+```csharp
+public sealed class MySystem : EntitySystem, IPostInjectInit
+{
+    [Dependency] private readonly IConfigurationManager _cfg = default!;
+
+    void IPostInjectInit.PostInject()
+    {
+        // _cfg is available here, but the event bus is not yet set up
+        Log = LogManager.GetSawmill("my_system");
+    }
+}
+```
+
+`EntitySystem` already implements `IPostInjectInit` to set up its `Log` sawmill. Override the protected `PostInject()` method if you need to extend this behavior.
+
+## InjectDependencies for non-IoC objects
+
+Objects that are **not** created by the IoC container (e.g., plain C# classes you `new` yourself) can still receive injection via `InjectDependencies`:
+
+```csharp
+public sealed class MyHelper
+{
+    [Dependency] private readonly IEntityManager _entityManager = default!;
+    [Dependency] private readonly IMapManager _mapManager = default!;
+
+    // Fields are NOT filled by the constructor — call InjectDependencies after new()
+}
+
+// Usage:
+var helper = IoCManager.InjectDependencies(new MyHelper());
+// helper._entityManager and helper._mapManager are now resolved
+```
+
+<Tip>
+  `InjectDependencies` does **not** call `IPostInjectInit.PostInject()`. If you need that, call it manually after injection.
+</Tip>
+
+## Quick reference
+
+| API | When to use |
+|---|---|
+| `[Dependency]` field | Preferred — zero-cost after `BuildGraph`, no boilerplate. |
+| `IoCManager.Resolve<T>()` | One-off manual resolve; cache the result. |
+| `IoCManager.Resolve(ref T?)` | Lazy cache pattern — only resolves once. |
+| `IoCManager.RegisterInstance<T>()` | Pre-existing object, no `BuildGraph` needed. |
+| `IoCManager.InjectDependencies(obj)` | Inject into objects you created with `new`. |
+| `IoCManager.BuildGraph()` | Call once after all `Register<>()` calls. |
